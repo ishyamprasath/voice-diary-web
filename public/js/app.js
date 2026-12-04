@@ -208,6 +208,7 @@ async function webauthnVerify() {
 async function renderHome() {
   const m = shell("Voice Diary", "", "home");
   const sum = await db.dateSummary();
+  if (!m.isConnected) return; // a newer view replaced this one while loading
   const t = today(), h = new Date().getHours();
   const greet = h < 12 ? "Good morning" : h < 17 ? "Good afternoon" : "Good evening";
   const tSum = sum.get(todayIso());
@@ -348,10 +349,12 @@ async function renderDay(date) {
     if (route().arg !== date) return;
     urls.forEach(URL.revokeObjectURL); urls = [];
     const items = await db.byDate(date);
+    if (!list.isConnected) return;
     $("#count").textContent = items.length ? `${items.length}` : "";
     list.innerHTML = items.length ? items.map(entryHtml).join("") : `<div class="card empty">${icon("book", 34)}<div>This page is empty.<br>Write, speak, or attach something above.</div></div>`;
   }
   await drawEntries();
+  if (!m.isConnected) return;
 
   // pending action from the assistant
   const p = S.pending; S.pending = null;
@@ -582,6 +585,7 @@ async function renderSettings() {
   const est = await navigator.storage?.estimate?.().catch(() => null);
   const persisted = await navigator.storage?.persisted?.().catch(() => false);
   let status = null; try { status = await (await fetch("/api/status")).json(); } catch {}
+  if (!m.isConnected) return;
   m.innerHTML = `
     <div class="card"><label class="field" style="margin-top:0" for="sn">Your name</label><div class="row"><input id="sn" type="text" value="${esc(S.profile.name)}" maxlength="40"><button class="btn soft" id="snSave">Save</button></div></div>
     <div class="section-title"><span>Appearance & voice</span></div>
