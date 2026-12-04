@@ -1,0 +1,17 @@
+{
+  "name": "voice-diary-web",
+  "version": "1.0.0",
+  "description": "Voice Diary web MVP - Tamil/English voice diary with a Groq AI assistant",
+  "main": "server.js",
+  "type": "module",
+  "private": true,
+  "engines": { "node": ">=20" },
+  "scripts": { "start": "node server.js" },
+  "dependencies": {
+    "express": "^4.21.2",
+    "express-rate-limit": "^7.5.0",
+    "multer": "^2.0.2",
+    "helmet": "^8.0.0",
+    "compression": "^1.7.5"
+  }
+}

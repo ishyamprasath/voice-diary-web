@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: voice-diary-web
+    runtime: node
+    plan: free
+    buildCommand: npm install --omit=dev
+    startCommand: node server.js
+    healthCheckPath: /healthz
+    envVars:
+      - key: GROQ_API_KEY
+        sync: false
