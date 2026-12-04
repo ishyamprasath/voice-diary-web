@@ -40,7 +40,6 @@ const LS = localStorage;
 const S = {
   profile: null,
   unlocked: sessionStorage.getItem("vd-unlocked") === "1",
-  theme: LS.getItem("vd-theme") || "dark",
   sttLang: LS.getItem("vd-stt") || (LS.getItem("vd-lang") === "ta" ? "ta-IN" : "en-IN"),
   speakReplies: LS.getItem("vd-speak") !== "0",
   chat: [], busy: false,
@@ -52,12 +51,10 @@ ai.ownKey = LS.getItem("vd-groq-key") || "";
 const lang2 = () => (S.sttLang === "ta-IN" ? "ta" : "en");
 function setLang(l) { S.sttLang = l; LS.setItem("vd-stt", l); $$(".lang-toggle").forEach(paintLang); }
 function applyTheme() {
-  const dark = S.theme === "dark" || (S.theme === "system" && matchMedia("(prefers-color-scheme: dark)").matches);
-  document.documentElement.dataset.theme = dark ? "dark" : "light";
-  $('meta[name="theme-color"]').setAttribute("content", dark ? "#0E0B09" : "#FBF6EA");
+  document.documentElement.removeAttribute("data-theme");
+  try { LS.removeItem("vd-theme"); } catch {}
+  $('meta[name="theme-color"]')?.setAttribute("content", "#FBF6EA");
 }
-window.vdSetTheme = (m) => changeTheme(m);
-function changeTheme(m) { S.theme = m; LS.setItem("vd-theme", m); applyTheme(); }
 
 // ---------- location (location/LocationHelper.kt) ----------
 function currentPosition() {
@@ -866,8 +863,6 @@ async function renderSettings() {
     app.innerHTML = `<div class="screen"><div class="scroll" id="setScroll"><div style="padding:env(safe-area-inset-top) 16px 24px">
       <div class="headlineMedium ink" style="padding:20px 0 0 4px">Settings</div><div class="dbl-rule"></div>
       ${S.profile.name ? `<div class="bodyMedium pencil" style="padding:0 0 8px 4px">Signed in as ${esc(S.profile.name)}</div>` : ""}
-      ${card("Appearance", `<div class="bodyMedium ink" style="padding-bottom:8px">Theme</div><div class="seg-theme">${[["system", "System"], ["light", "Light"], ["dark", "Dark"]].map(([m, l]) =>
-        `<button class="labelLarge ${S.theme === m ? "on" : ""}" data-mode="${m}">${l}</button>`).join("")}</div>`)}
       ${card("AI assistant · Groq", `<div class="bodySmall pencil">${ai.serverHasKey ? "✅ Built-in Groq key included. Leave the field blank to use it, or paste your own to override."
           : "No built-in Groq key — get one free at console.groq.com/keys (starts with gsk_)."}</div>
         <div class="bodySmall pencil" style="padding-top:4px">If Groq is unreachable the app still saves your words offline, so nothing is lost.</div>
@@ -890,7 +885,6 @@ async function renderSettings() {
       <div class="bodySmall pencil" style="padding:8px 0 0 4px">Voice Diary 1.3 · all entries, photos and files are stored only in this browser on this device.</div>
     </div></div>${bottomBar("settings")}</div>`;
     mountLang(app); $("#setScroll").scrollTop = top;
-    $$("[data-mode]").forEach((b) => b.onclick = () => { changeTheme(b.dataset.mode); draw(); });
     const key = $("#key"); key.oninput = () => { st.key = key.value.trim(); };
     $("#eye").onclick = () => { st.showKey = !st.showKey; draw(); };
     $("#saveKey").onclick = () => { persist(); toast("Saved"); };
@@ -928,7 +922,6 @@ async function render() {
     default: return renderHome();
   }
 }
-matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", applyTheme);
 if ("serviceWorker" in navigator) addEventListener("load", () => navigator.serviceWorker.register("/sw.js").catch(() => {}));
 (async () => {
   applyTheme();

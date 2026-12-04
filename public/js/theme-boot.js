@@ -1,8 +1,7 @@
-// Apply saved theme before first paint (avoids a white flash in dark mode).
+// Light cream-parchment is the only theme. Ignore any leftover preference.
 (function () {
   try {
-    var t = localStorage.getItem("vd-theme") || "dark";
-    var dark = t === "dark" || (t === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
-    document.documentElement.dataset.theme = dark ? "dark" : "light";
+    document.documentElement.removeAttribute("data-theme");
+    localStorage.removeItem("vd-theme");
   } catch (e) {}
 })();

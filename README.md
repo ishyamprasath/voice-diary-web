@@ -15,7 +15,7 @@ videos, documents and locations, plus an AI voice assistant (Groq tool calling) 
   Falls back to offline rules if the AI is unreachable, so notes are never lost.
 - **Search** across text, transcripts, file names and addresses, plus date phrases ("last Monday", "நேற்று").
 - **PIN lock** (name + 4-digit PIN entered twice), optional fingerprint / device unlock via WebAuthn, auto-lock.
-- Leather-journal UI (dark brown/black leather, gold accents, Playfair Display + Inter + Noto Tamil), dark by default with a cream-parchment light mode, installable PWA.
+- Leather-journal UI in a single cream-parchment light theme (gold accents, Playfair Display + Inter + Noto Tamil), installable PWA.
 
 ## Architecture
 - Diary data stays **in the browser** (IndexedDB, attachments as blobs). No accounts, no shared database.
