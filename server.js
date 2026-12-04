@@ -43,14 +43,19 @@ app.use(
 );
 
 // ---- rate limits (public demo link) ----
+// Render fronts the app with Cloudflare + its own load balancer, so req.ip can be a proxy hop. Prefer the
+// edge-provided client IP headers (overwritten by Cloudflare, so not client-spoofable), then the left-most XFF.
+const clientIp = (req) =>
+  String(req.headers["cf-connecting-ip"] || req.headers["true-client-ip"] || (req.headers["x-forwarded-for"] || "").split(",")[0] || req.ip || "unknown").trim();
+const rl = (opts) => rateLimit({ keyGenerator: clientIp, validate: false, legacyHeaders: false, ...opts });
 const msg429 = { error: "Too many requests — please wait a minute and try again." };
-const chatMinute = rateLimit({ windowMs: 60_000, limit: 20, standardHeaders: "draft-7", legacyHeaders: false, message: msg429 });
-const chatDay = rateLimit({ windowMs: 24 * 3600_000, limit: 300, standardHeaders: false, legacyHeaders: false,
+const chatMinute = rl({ windowMs: 60_000, limit: 20, standardHeaders: "draft-7", legacyHeaders: false, message: msg429 });
+const chatDay = rl({ windowMs: 24 * 3600_000, limit: 300, standardHeaders: false, legacyHeaders: false,
   message: { error: "Daily AI limit reached for this demo. Try again tomorrow." } });
-const sttMinute = rateLimit({ windowMs: 60_000, limit: 12, standardHeaders: "draft-7", legacyHeaders: false, message: msg429 });
-const sttDay = rateLimit({ windowMs: 24 * 3600_000, limit: 150, standardHeaders: false, legacyHeaders: false,
+const sttMinute = rl({ windowMs: 60_000, limit: 12, standardHeaders: "draft-7", legacyHeaders: false, message: msg429 });
+const sttDay = rl({ windowMs: 24 * 3600_000, limit: 150, standardHeaders: false, legacyHeaders: false,
   message: { error: "Daily transcription limit reached for this demo." } });
-const geoMinute = rateLimit({ windowMs: 60_000, limit: 10, standardHeaders: "draft-7", legacyHeaders: false, message: msg429 });
+const geoMinute = rl({ windowMs: 60_000, limit: 10, standardHeaders: "draft-7", legacyHeaders: false, message: msg429 });
 
 const safeError = (status) =>
   status === 401 || status === 403 ? "AI service key problem on the server."
