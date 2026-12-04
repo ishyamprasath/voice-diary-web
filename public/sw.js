@@ -1,5 +1,5 @@
 // Service worker: offline app shell. API calls always go to the network.
-const VERSION = "vd-web-v13";
+const VERSION = "vd-web-v14-leather";
 const SHELL = ["/", "/index.html", "/styles.css", "/manifest.webmanifest", "/js/app.js", "/js/db.js", "/js/dates.js",
   "/js/speech.js", "/js/assistant.js", "/js/ui.js", "/js/theme-boot.js", "/icons/icon.svg", "/icons/icon-192.png", "/icons/icon-512.png"];
 self.addEventListener("install", (e) => { e.waitUntil(caches.open(VERSION).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting())); });
