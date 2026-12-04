@@ -10,12 +10,22 @@ import { TOOLS } from "./tools.js";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = process.env.PORT || 3000;
 const GROQ_BASE = "https://api.groq.com/openai/v1";
-const ALLOWED_MODELS = new Set(["openai/gpt-oss-120b", "openai/gpt-oss-20b", "llama-3.3-70b-versatile"]);
+// Same choices as the Android app (SettingsStore.GROQ_MODEL_CHOICES).
+const MODEL_CHOICES = [
+  ["openai/gpt-oss-120b", "GPT-OSS 120B — best on Groq (default)"],
+  ["qwen/qwen3.8-27b", "Qwen 3.8 27B — good multilingual"],
+  ["openai/gpt-oss-20b", "GPT-OSS 20B — fastest"],
+];
+const ALLOWED_MODELS = new Set(MODEL_CHOICES.map((m) => m[0]));
 const DEFAULT_MODEL = "openai/gpt-oss-120b";
-const FALLBACK_CHAIN = ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "llama-3.3-70b-versatile"];
+const FALLBACK_CHAIN = ["openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b"];
 const WHISPER_MODEL = "whisper-large-v3";
 
-const groqKey = () => (process.env.GROQ_API_KEY || "").trim();
+const serverKey = () => (process.env.GROQ_API_KEY || "").trim();
+// Optional per-browser override (Settings › "Groq key override"), sent as a header and never stored or logged.
+const userKey = (req) => { const k = String(req.headers["x-groq-key"] || "").trim(); return /^gsk_[A-Za-z0-9]{20,}$/.test(k) ? k : ""; };
+const keyFor = (req) => userKey(req) || serverKey();
+const groqKey = serverKey;
 
 const app = express();
 app.set("trust proxy", 1); // Render sits behind one proxy hop
@@ -31,7 +41,7 @@ app.use(
         fontSrc: ["'self'", "https://fonts.gstatic.com", "data:"],
         imgSrc: ["'self'", "data:", "blob:"],
         mediaSrc: ["'self'", "blob:", "data:"],
-        connectSrc: ["'self'"],
+        connectSrc: ["'self'", "https://fonts.googleapis.com", "https://fonts.gstatic.com"],
         frameSrc: ["'self'", "blob:"],
         objectSrc: ["'self'", "blob:"],
         workerSrc: ["'self'"],
@@ -57,19 +67,22 @@ const sttDay = rl({ windowMs: 24 * 3600_000, limit: 150, standardHeaders: false,
   message: { error: "Daily transcription limit reached for this demo." } });
 const geoMinute = rl({ windowMs: 60_000, limit: 10, standardHeaders: "draft-7", legacyHeaders: false, message: msg429 });
 
+// Same wording as the Android GroqClient errors.
 const safeError = (status) =>
-  status === 401 || status === 403 ? "AI service key problem on the server."
-  : status === 429 ? "AI free-tier rate limit hit, try again in a minute."
-  : status === 404 ? "AI model not available."
-  : `AI service error (${status}).`;
+  "Groq: " + (status === 401 || status === 403 ? `API key rejected (${status}).`
+  : status === 429 ? "free-tier rate limit hit, try again in a minute."
+  : status === 404 ? `model not found (${status}).`
+  : `error ${status}.`);
 
 app.get("/healthz", (_req, res) => res.json({ ok: true, ai: Boolean(groqKey()) }));
-app.get("/api/status", (_req, res) => res.json({ ai: Boolean(groqKey()), models: [...ALLOWED_MODELS], defaultModel: DEFAULT_MODEL }));
+app.get("/api/status", (_req, res) => res.json({ ai: Boolean(serverKey()), models: MODEL_CHOICES, defaultModel: DEFAULT_MODEL }));
 
 // ---- /api/chat: forwards a conversation + the fixed diary tool schemas to Groq ----
 app.post("/api/chat", chatMinute, chatDay, express.json({ limit: "200kb" }), async (req, res) => {
-  if (!groqKey()) return res.status(503).json({ error: "AI is not configured on the server." });
-  const { messages, model } = req.body || {};
+  if (!keyFor(req)) return res.status(503).json({ error: "No Groq key — add one in Settings." });
+  const { messages, model, purpose } = req.body || {};
+  const own = Boolean(userKey(req));
+  const noTools = purpose === "tidy";
   if (!Array.isArray(messages) || messages.length === 0 || messages.length > 40)
     return res.status(400).json({ error: "messages must be a non-empty array (max 40)." });
   const okRoles = new Set(["system", "user", "assistant", "tool"]);
@@ -81,17 +94,19 @@ app.post("/api/chat", chatMinute, chatDay, express.json({ limit: "200kb" }), asy
     if (m.role === "tool") { c.tool_call_id = String(m.tool_call_id || ""); if (m.name) c.name = String(m.name); }
     clean.push(c);
   }
-  const first = ALLOWED_MODELS.has(model) ? model : DEFAULT_MODEL;
+  const custom = own && typeof model === "string" && /^[\w.\-/:]{3,80}$/.test(model);
+  const first = ALLOWED_MODELS.has(model) || custom ? model : DEFAULT_MODEL;
   // Groq free tier has small per-model token-per-minute buckets; on 429 fall through to the next model.
   const chain = [first, ...FALLBACK_CHAIN.filter((m) => m !== first)];
   let lastStatus = 502;
   for (const mdl of chain) {
-    const body = { model: mdl, messages: clean, tools: TOOLS, tool_choice: "auto", temperature: 0.2, max_tokens: 1024 };
+    const body = noTools ? { model: mdl, messages: clean, temperature: 0.2, max_tokens: 800 }
+      : { model: mdl, messages: clean, tools: TOOLS, tool_choice: "auto", temperature: 0.2, max_tokens: 1024 };
     if (mdl.includes("gpt-oss")) body.reasoning_effort = "low";
     try {
       const r = await fetch(`${GROQ_BASE}/chat/completions`, {
         method: "POST",
-        headers: { Authorization: `Bearer ${groqKey()}`, "Content-Type": "application/json", "User-Agent": "VoiceDiary-Web/1.0" },
+        headers: { Authorization: `Bearer ${keyFor(req)}`, "Content-Type": "application/json", "User-Agent": "VoiceDiary-Web/1.3" },
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(45_000),
       });
@@ -115,7 +130,7 @@ app.post("/api/chat", chatMinute, chatDay, express.json({ limit: "200kb" }), asy
 // ---- /api/transcribe: Groq Whisper speech-to-text (fallback when the browser has no Web Speech) ----
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 20 * 1024 * 1024, files: 1 } });
 app.post("/api/transcribe", sttMinute, sttDay, upload.single("file"), async (req, res) => {
-  if (!groqKey()) return res.status(503).json({ error: "AI is not configured on the server." });
+  if (!keyFor(req)) return res.status(503).json({ error: "No Groq key — add one in Settings." });
   if (!req.file) return res.status(400).json({ error: "No audio file." });
   const lang = ["ta", "en"].includes(req.body?.language) ? req.body.language : null;
   const fd = new FormData();
@@ -128,7 +143,7 @@ app.post("/api/transcribe", sttMinute, sttDay, upload.single("file"), async (req
   fd.append("file", new Blob([req.file.buffer], { type: mime }), `audio.${ext}`);
   try {
     const r = await fetch(`${GROQ_BASE}/audio/transcriptions`, {
-      method: "POST", headers: { Authorization: `Bearer ${groqKey()}`, "User-Agent": "VoiceDiary-Web/1.0" },
+      method: "POST", headers: { Authorization: `Bearer ${keyFor(req)}`, "User-Agent": "VoiceDiary-Web/1.3" },
       body: fd, signal: AbortSignal.timeout(60_000),
     });
     if (!r.ok) {

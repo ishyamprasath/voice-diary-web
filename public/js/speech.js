@@ -19,13 +19,28 @@ export class AudioRecorder {
     this.chunks = [];
     this.rec.ondataavailable = (e) => e.data?.size && this.chunks.push(e.data);
     this.t0 = Date.now();
+    this.peak = 0; this.level = 0;
+    try {
+      // Level meter (drives the pulsing record button) + peak, used to skip Whisper on silent clips.
+      this.ac = new (window.AudioContext || window.webkitAudioContext)();
+      const an = this.ac.createAnalyser(); an.fftSize = 1024;
+      this.ac.createMediaStreamSource(this.stream).connect(an);
+      const buf = new Float32Array(an.fftSize);
+      this.meter = setInterval(() => {
+        an.getFloatTimeDomainData(buf);
+        let m = 0; for (const v of buf) m = Math.max(m, Math.abs(v));
+        this.level = Math.round(m * 32767); this.peak = Math.max(this.peak, this.level);
+      }, 100);
+    } catch { this.peak = 32767; }
     this.rec.start(250);
   }
+  #closeMeter() { clearInterval(this.meter); try { this.ac?.close(); } catch {} }
   get elapsed() { return this.t0 ? Date.now() - this.t0 : 0; }
   stop() {
     return new Promise((res) => {
       if (!this.rec || this.rec.state === "inactive") return res(null);
       this.rec.onstop = () => {
+        this.#closeMeter();
         this.stream.getTracks().forEach((t) => t.stop());
         const type = this.rec.mimeType || "audio/webm";
         res({ blob: new Blob(this.chunks, { type }), mime: type, durationMs: Date.now() - this.t0 });
@@ -33,14 +48,15 @@ export class AudioRecorder {
       this.rec.stop();
     });
   }
-  cancel() { try { this.rec?.stop(); } catch {} this.stream?.getTracks().forEach((t) => t.stop()); }
+  cancel() { this.#closeMeter(); try { this.rec?.stop(); } catch {} this.stream?.getTracks().forEach((t) => t.stop()); }
 }
 
 export async function transcribeBlob(blob, lang) {
   const fd = new FormData();
   fd.append("language", lang === "ta" ? "ta" : "en");
   fd.append("file", blob, "audio");
-  const r = await fetch("/api/transcribe", { method: "POST", body: fd });
+  const own = localStorage.getItem("vd-groq-key");
+  const r = await fetch("/api/transcribe", { method: "POST", body: fd, headers: own ? { "X-Groq-Key": own } : {} });
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.error || `Transcription failed (${r.status})`);
   return j.text || "";
@@ -61,7 +77,7 @@ export class Dictation {
   #startWebSpeech(lang) {
     const r = new SR();
     this.sr = r; this.finalText = "";
-    r.lang = langCode(lang); r.interimResults = true; r.continuous = true; r.maxAlternatives = 1;
+    r.lang = langCode(lang); r.interimResults = true; r.continuous = !!this.continuous; r.maxAlternatives = 1;
     r.onresult = (ev) => {
       let interim = "";
       for (let i = ev.resultIndex; i < ev.results.length; i++) {
@@ -112,8 +128,10 @@ export class Dictation {
 let voices = [];
 const loadVoices = () => { voices = window.speechSynthesis?.getVoices() || []; };
 if (window.speechSynthesis) { loadVoices(); speechSynthesis.onvoiceschanged = loadVoices; }
-export function speak(text, tamil) {
-  if (!window.speechSynthesis || !text) return;
+/** Chooses Tamil (ta-IN) or English (en-IN) by script, like the Android Tts wrapper. Returns an error string or null. */
+export function speak(text, tamil = /[\u0B80-\u0BFF]/.test(text || "")) {
+  if (!window.speechSynthesis) return "Text-to-speech engine not available";
+  if (!text) return null;
   speechSynthesis.cancel();
   const u = new SpeechSynthesisUtterance(text);
   u.lang = tamil ? "ta-IN" : "en-IN";
@@ -121,5 +139,6 @@ export function speak(text, tamil) {
   if (v) u.voice = v;
   u.rate = 1.0;
   speechSynthesis.speak(u);
+  return tamil && voices.length && !voices.some((x) => x.lang?.startsWith("ta")) ? "Tamil voice not installed — install it in Settings › Text-to-speech." : null;
 }
 export const stopSpeaking = () => window.speechSynthesis?.cancel();

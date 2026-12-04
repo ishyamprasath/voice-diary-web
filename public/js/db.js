@@ -17,6 +17,18 @@ function open() {
   });
   return dbp;
 }
+const LEGACY = { text: "TEXT", photo: "PHOTO", audio: "AUDIO", video: "VIDEO", document: "DOCUMENT", location: "LOCATION" };
+/** Map early web-MVP records onto the Android data model (EntryType constants, content/fileSize/mimeType). */
+export function norm(e) {
+  if (!e) return e;
+  if (LEGACY[e.type]) {
+    e.type = e.via === "assistant" && e.type === "text" ? "VOICE" : LEGACY[e.type];
+    if (e.type === "LOCATION" && !e.content) e.content = e.label || "Location";
+  }
+  if (e.fileSize == null && e.size != null) e.fileSize = e.size;
+  if (!e.mimeType && e.mime) e.mimeType = e.mime;
+  return e;
+}
 const req = (r) => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
 async function store(name, mode = "readonly") { return (await open()).transaction(name, mode).objectStore(name); }
 
@@ -32,7 +44,7 @@ export async function addEntry(e) {
   delete rec.id;
   return req((await store("entries", "readwrite")).add(rec));
 }
-export async function getEntry(id) { return req((await store("entries")).get(Number(id))); }
+export async function getEntry(id) { return norm(await req((await store("entries")).get(Number(id)))); }
 export async function updateEntry(id, patch) {
   const s = await store("entries", "readwrite");
   const cur = await req(s.get(Number(id)));
@@ -49,30 +61,32 @@ export async function deleteEntry(id) {
 }
 export async function byDate(date) {
   const list = await req((await store("entries")).index("date").getAll(date));
-  return list.sort((a, b) => a.createdAt - b.createdAt);
+  return list.map(norm).sort((a, b) => a.createdAt - b.createdAt);
 }
-export async function all() { return req((await store("entries")).getAll()); }
-export async function recent(limit = 10) { return (await all()).sort((a, b) => b.createdAt - a.createdAt).slice(0, limit); }
-/** date -> {count, preview, types} for all dates with entries */
-export async function dateSummary() {
+export async function all() { return (await req((await store("entries")).getAll())).map(norm); }
+export async function recent(limit = 10) { return (await all()).sort((a, b) => b.date.localeCompare(a.date) || b.createdAt - a.createdAt).slice(0, limit); }
+/** Same shape as the Android DaySummary query: newest date first. */
+export async function summaries() {
   const map = new Map();
-  for (const e of await all()) {
-    const s = map.get(e.date) || { date: e.date, count: 0, preview: "", types: new Set(), last: 0 };
-    s.count++; s.types.add(e.type);
-    const txt = e.content || e.transcript || e.fileName || e.address || "";
-    if (txt && !s.preview) s.preview = txt;
-    s.last = Math.max(s.last, e.createdAt);
+  for (const e of (await all()).sort((x, y) => x.createdAt - y.createdAt)) {
+    const s = map.get(e.date) || { date: e.date, count: 0, photos: 0, locations: 0, files: 0, preview: null };
+    s.count++;
+    if (e.type === "PHOTO") s.photos++;
+    if (e.type === "LOCATION") s.locations++;
+    if (["AUDIO", "VIDEO", "DOCUMENT"].includes(e.type)) s.files++;
+    if (!s.preview && e.content) s.preview = e.content;
     map.set(e.date, s);
   }
-  return map;
+  return [...map.values()].sort((a, b) => b.date.localeCompare(a.date));
 }
-export async function search(q) {
+/** Substring match on content, address, date, fileName, transcript (like the Android LIKE query). */
+export async function search(q, limit = 200) {
   const n = q.trim().toLowerCase();
   if (!n) return [];
-  const terms = n.split(/\s+/);
   return (await all())
-    .filter((e) => { const hay = [e.content, e.transcript, e.fileName, e.address, e.label, e.date, e.type].filter(Boolean).join(" ").toLowerCase(); return terms.every((t) => hay.includes(t)); })
-    .sort((a, b) => (b.date.localeCompare(a.date)) || b.createdAt - a.createdAt);
+    .filter((e) => [e.content, e.address, e.date, e.fileName, e.transcript].some((f) => f && String(f).toLowerCase().includes(n)))
+    .sort((a, b) => b.date.localeCompare(a.date) || b.createdAt - a.createdAt)
+    .slice(0, limit);
 }
 export async function clearAll() {
   const db = await open();

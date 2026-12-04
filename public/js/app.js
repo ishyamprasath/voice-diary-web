@@ -1,194 +1,190 @@
+// Voice Diary web — screen-for-screen port of the Android v1.3 Compose UI (MainActivity + ui/screens/*).
 import * as db from "./db.js";
-import { iso, fromIso, today, todayIso, addDays, fmtLong, fmtShort, fmtTamil, relLabel, resolveDate, containsTamil } from "./dates.js";
-import { Dictation, AudioRecorder, transcribeBlob, speak, stopSpeaking, hasWebSpeech } from "./speech.js";
-import { Assistant, mapsUrl } from "./assistant.js";
-import { icon } from "./icons.js";
+import { iso, fromIso, today, todayIso, addDays, resolveDate, containsTamil } from "./dates.js";
+import { Dictation, AudioRecorder, transcribeBlob, speak, stopSpeaking } from "./speech.js";
+import { Assistant, mapsUrl, ai, aiCleanup, testGroq } from "./assistant.js";
+import { $, $$, esc, ms, iconTile, emptyHint, toast, alertDialog, bottomSheet, viewer, closeAllLayers } from "./ui.js";
 
-// ---------- helpers ----------
-const $ = (s, el = document) => el.querySelector(s);
-const $$ = (s, el = document) => [...el.querySelectorAll(s)];
-const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-const app = $("#app");
-let toastT;
-function toast(msg, ms = 2600) { const t = $("#toast"); t.textContent = msg; t.classList.add("show"); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove("show"), ms); }
-const fmtTime = (ts) => new Date(ts).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" });
-const fmtDur = (ms) => { const s = Math.round((ms || 0) / 1000); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
-const fmtSize = (b) => (b > 1048576 ? `${(b / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round((b || 0) / 1024))} KB`);
-const bufHex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
-const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
-const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
-async function hashPin(pin, salt) { return bufHex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${salt}:${pin}:voice-diary`))); }
+// ---------- date formatting (ai/DiaryDates.kt) ----------
+const WD = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const WD_TA = ["ஞாயிறு", "திங்கள்", "செவ்வாய்", "புதன்", "வியாழன்", "வெள்ளி", "சனி"];
+const MON = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const D = {
+  long: (d) => `${WD[d.getDay()]}, ${d.getDate()} ${MON[d.getMonth()]} ${d.getFullYear()}`,
+  short: (d) => `${WD[d.getDay()].slice(0, 3)}, ${d.getDate()} ${MON[d.getMonth()].slice(0, 3)} ${d.getFullYear()}`,
+  weekdayTamil: (d) => WD_TA[d.getDay()],
+  monthName: (d) => MON[d.getMonth()],
+  rel: (d) => { const n = Math.round((d - today()) / 864e5); return n === 0 ? "Today" : n === -1 ? "Yesterday" : n === 1 ? "Tomorrow" : null; },
+};
+const timeFmt = (ts) => { const d = new Date(ts); const h = d.getHours() % 12 || 12; return `${h}:${String(d.getMinutes()).padStart(2, "0")} ${d.getHours() < 12 ? "AM" : "PM"}`; };
+const mmss = (msv) => { const s = Math.floor((msv || 0) / 1000); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
+const humanSize = (b) => b == null ? "" : b < 1024 ? `${b} B` : b < 1048576 ? `${(b / 1024).toFixed(1)} KB` : `${(b / 1048576).toFixed(1)} MB`;
+function docKind(name, mime) {
+  const ext = (name || "").includes(".") ? name.split(".").pop().toLowerCase() : ""; const m = mime || "";
+  if (ext === "pdf" || m.includes("pdf")) return "PDF";
+  if (["doc", "docx", "odt", "rtf"].includes(ext) || m.includes("word")) return "DOC";
+  if (["xls", "xlsx", "csv", "ods"].includes(ext) || m.includes("sheet") || m.includes("excel")) return "XLS";
+  if (["ppt", "pptx", "odp"].includes(ext) || m.includes("presentation") || m.includes("powerpoint")) return "PPT";
+  if (["zip", "rar", "7z", "tar", "gz"].includes(ext) || m.includes("zip") || m.includes("compressed")) return "ZIP";
+  if (["txt", "md", "log"].includes(ext) || m.startsWith("text/")) return "TXT";
+  if (m.startsWith("image/")) return "IMG"; if (m.startsWith("audio/")) return "AUD"; if (m.startsWith("video/")) return "VID";
+  return ext.toUpperCase().slice(0, 4) || "FILE";
+}
+const BADGE = { PDF: "#C62828", DOC: "#1565C0", XLS: "#2E7D32", PPT: "#D84315", ZIP: "#6D4C41", TXT: "#546E7A" };
+const TYPE_ICON = { VOICE: "mic", PHOTO: "photo_camera", LOCATION: "location_on", AUDIO: "graphic_eq", VIDEO: "videocam", DOCUMENT: "attach_file", TEXT: "edit_note" };
+const TYPE_LABEL = { VOICE: "Dictated note", PHOTO: "Photo", LOCATION: "Location", AUDIO: "Voice message", VIDEO: "Video", DOCUMENT: "Document", TEXT: "Note" };
+const SILENCE_PEAK = 1200;
 
-let urls = [];
-const objUrl = (blob) => { const u = URL.createObjectURL(blob); urls.push(u); return u; };
-let cleanups = [];
-const onCleanup = (fn) => cleanups.push(fn);
-
-// ---------- state ----------
+// ---------- state (AppViewModel) ----------
+const LS = localStorage;
 const S = {
   profile: null,
   unlocked: sessionStorage.getItem("vd-unlocked") === "1",
-  lang: localStorage.getItem("vd-lang") || "en",
-  theme: localStorage.getItem("vd-theme") || "system",
-  model: localStorage.getItem("vd-model") || "openai/gpt-oss-120b",
-  speakReplies: localStorage.getItem("vd-speak") !== "0",
-  calMonth: new Date(today().getFullYear(), today().getMonth(), 1),
-  cam: { date: null, caption: "" },
-  chat: [],
-  pending: null, // {date, action}
-  lastDate: todayIso(),
-  installPrompt: null,
+  theme: LS.getItem("vd-theme") || "system",
+  sttLang: LS.getItem("vd-stt") || (LS.getItem("vd-lang") === "ta" ? "ta-IN" : "en-IN"),
+  speakReplies: LS.getItem("vd-speak") !== "0",
+  chat: [], busy: false,
+  calMonth: null,
+  askedLocation: sessionStorage.getItem("vd-asked-loc") === "1",
 };
-const setLang = (l) => { S.lang = l; localStorage.setItem("vd-lang", l); };
+ai.model = LS.getItem("vd-model") || "openai/gpt-oss-120b";
+ai.ownKey = LS.getItem("vd-groq-key") || "";
+const lang2 = () => (S.sttLang === "ta-IN" ? "ta" : "en");
+function setLang(l) { S.sttLang = l; LS.setItem("vd-stt", l); $$(".lang-toggle").forEach(paintLang); }
 function applyTheme() {
   const dark = S.theme === "dark" || (S.theme === "system" && matchMedia("(prefers-color-scheme: dark)").matches);
   document.documentElement.dataset.theme = dark ? "dark" : "light";
-  $('meta[name="theme-color"]').setAttribute("content", dark ? "#0B0F19" : "#4F46E5");
+  $('meta[name="theme-color"]').setAttribute("content", dark ? "#0B1020" : "#FFFFFF");
 }
-const isDark = () => document.documentElement.dataset.theme === "dark";
+function changeTheme(m) { S.theme = m; LS.setItem("vd-theme", m); applyTheme(); }
 
-// ---------- location ----------
-function getPosition() {
-  return new Promise((res, rej) => {
-    if (!navigator.geolocation) return rej(new Error("Location isn't supported in this browser"));
-    navigator.geolocation.getCurrentPosition(res, (e) => rej(new Error(e.code === 1 ? "Location permission denied" : "Couldn't get a GPS fix")),
-      { enableHighAccuracy: true, timeout: 20000, maximumAge: 30000 });
+// ---------- location (location/LocationHelper.kt) ----------
+function currentPosition() {
+  return new Promise((res) => {
+    if (!navigator.geolocation) return res({ error: "Location isn't available in this browser." });
+    navigator.geolocation.getCurrentPosition((p) => res({ p }), (e) => res({ error: e.code === 1
+      ? "Location permission not granted. Allow location for this site and try again."
+      : "Could not get a GPS fix. Turn on location services and try again outdoors." }), { enableHighAccuracy: true, timeout: 20000, maximumAge: 60000 });
   });
 }
-async function saveLocation(date, label, note) {
-  try {
-    const p = await getPosition();
-    const lat = +p.coords.latitude.toFixed(6), lng = +p.coords.longitude.toFixed(6);
-    let address = null;
-    try { const r = await fetch(`/api/geocode?lat=${lat}&lng=${lng}`); if (r.ok) address = (await r.json()).address; } catch {}
-    const content = [label, note].filter(Boolean).join(" — ");
-    const id = await db.addEntry({ date, type: "location", lat, lng, accuracy: Math.round(p.coords.accuracy), address, label: label || null, content });
-    return { ok: true, id, date, address: address || `${lat}, ${lng}`, lat, lng, map: mapsUrl({ lat, lng }) };
-  } catch (e) { return { ok: false, error: e.message }; }
+async function saveCurrentLocation(date, label, note) {
+  const { p, error } = await currentPosition();
+  if (!p) return { ok: false, error };
+  const lat = p.coords.latitude, lng = p.coords.longitude;
+  let address = null;
+  try { const r = await fetch(`/api/geocode?lat=${lat}&lng=${lng}`); if (r.ok) address = (await r.json()).address; } catch {}
+  address = address || `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
+  const content = [label, note].filter(Boolean).join(" — ") || "Location";
+  const id = await db.addEntry({ date, type: "LOCATION", content, lat, lng, address });
+  changed();
+  return { ok: true, id, date, address, lat, lng, accuracy_m: p.coords.accuracy, map: mapsUrl({ lat, lng }) };
 }
-const assistant = new Assistant({ saveLocation });
+async function vmSaveLocation(date, label) {
+  toast("Getting your location…");
+  const r = await saveCurrentLocation(date, label, null);
+  toast(r.ok ? `Location saved: ${r.address}` : r.error || "Location failed");
+}
+const assistant = new Assistant({ saveLocation: saveCurrentLocation });
+
+// db change notifications -> current screen refresh
+let onChanged = null;
+function changed() { onChanged?.(); }
 
 // ---------- router ----------
-const route = () => { const h = location.hash.replace(/^#\/?/, ""); const [name, arg] = h.split("/"); return { name: name || "home", arg }; };
-const go = (path) => { if (location.hash === `#/${path}`) render(); else location.hash = `#/${path}`; };
-window.addEventListener("hashchange", () => render());
-
-// ---------- shell ----------
-function shell(title, inner, active, opts = {}) {
-  const nav = (r, ic, label) => `<button class="nav-item ${active === r ? "active" : ""}" data-go="${r === "day" ? "day/" + todayIso() : r}" aria-label="${label}"><span class="pill">${icon(ic, 22)}</span>${label}</button>`;
-  app.innerHTML = `
-  <div class="shell">
-    <header class="topbar">
-      ${opts.back ? `<button class="icon-btn" data-go="${opts.back}" aria-label="Back">${icon("left")}</button>` : ""}
-      <h1>${opts.back ? "" : '<span class="logo-dot"></span>'}${title}</h1>
-      <button class="icon-btn" id="themeBtn" aria-label="Toggle dark mode">${icon(isDark() ? "sun" : "moon")}</button>
-      <button class="icon-btn" data-go="settings" aria-label="Settings">${icon("settings")}</button>
-    </header>
-    <main id="main">${inner}</main>
-  </div>
-  <nav class="bottomnav"><div class="inner">
-    ${nav("home", "home", "Home")}${nav("day", "book", "Diary")}
-    <button class="nav-voice ${active === "voice" ? "active" : ""}" data-go="voice" aria-label="Voice assistant">${icon("mic", 28)}</button>
-    ${nav("camera", "camera", "Camera")}${nav("search", "search", "Search")}
-  </div></nav>`;
-  $("#themeBtn").onclick = () => { S.theme = isDark() ? "light" : "dark"; localStorage.setItem("vd-theme", S.theme); applyTheme(); $("#themeBtn").innerHTML = icon(isDark() ? "sun" : "moon"); };
-  return $("#main");
+function route() {
+  const h = location.hash.replace(/^#\/?/, "");
+  const [path, qs] = h.split("?");
+  const [name, arg] = path.split("/");
+  return { name: name || "home", arg: arg || "", q: new URLSearchParams(qs || "") };
 }
+let depth = 0;
+const go = (path) => { depth++; location.hash = `#/${path}`; };
+const back = () => { if (depth > 0) { depth--; history.back(); } else location.hash = "#/home"; };
+window.addEventListener("hashchange", () => render());
 document.addEventListener("click", (e) => { const g = e.target.closest("[data-go]"); if (g) { e.preventDefault(); go(g.dataset.go); } });
 
-const langSeg = (id = "langSeg") => `<div class="seg" id="${id}" role="group" aria-label="Speech language"><button data-l="en" class="${S.lang === "en" ? "on" : ""}">EN</button><button data-l="ta" class="ta ${S.lang === "ta" ? "on" : ""}">தமிழ்</button></div>`;
-function bindLangSeg(root, id = "langSeg", onChange) {
-  const seg = $(`#${id}`, root); if (!seg) return;
-  seg.onclick = (e) => { const b = e.target.closest("button[data-l]"); if (!b) return; setLang(b.dataset.l); $$("button", seg).forEach((x) => x.classList.toggle("on", x === b)); onChange?.(b.dataset.l); };
+const TABS = [["home", "Home", "home"], ["camera", "Camera", "photo_camera"], ["voice", "Assistant", "mic"], ["search", "Search", "search"], ["settings", "Settings", "settings"]];
+function bottomBar(active) {
+  return `<nav class="bottombar"><div class="bar"><div class="tabs">${TABS.map(([r, label, icon]) => r === "voice" ? '<div style="flex:1"></div>'
+    : `<button class="tab ${active === r ? "sel" : ""}" data-tab="${r}" aria-label="${label}"><span class="pill">${ms(icon, 22)}</span><span class="labelSmall">${label}</span></button>`).join("")}</div></div>
+    <div class="fab-ring"><button class="fab" data-tab="voice" aria-label="Voice assistant">${ms("mic", 30)}</button></div></nav>`;
 }
-/** Wire a mic button to dictate into a textarea/input. */
-function bindMic(btn, field, interimEl, onFinal) {
-  let base = "";
+document.addEventListener("click", (e) => {
+  const t = e.target.closest("[data-tab]"); if (!t) return;
+  const r = t.dataset.tab; if (route().name === r && !route().arg) return;
+  depth = 0; location.hash = `#/${r}`; // tab switches reset the back stack, like popUpTo(start)
+});
+
+// ---------- LangToggle + speech helpers ----------
+const langToggle = () => `<div class="lang-toggle" role="group" aria-label="Speech language"><button data-l="ta-IN">தமிழ்</button><button data-l="en-IN">EN</button></div>`;
+function paintLang(el) { $$("button", el).forEach((b) => b.classList.toggle("on", b.dataset.l === S.sttLang)); }
+document.addEventListener("click", (e) => { const b = e.target.closest(".lang-toggle button[data-l]"); if (b) setLang(b.dataset.l); });
+const mountLang = (root) => $$(".lang-toggle", root).forEach(paintLang);
+
+let activeDictation = null;
+/** One-shot speech-to-text like rememberSpeechToText(): result(text) when the user stops speaking. */
+function listen(btn, onResult, onDone) {
+  if (activeDictation?.active) { activeDictation.stop(); return; }
   const d = new Dictation({
-    onUpdate: (fin, interim) => { field.value = (base + (base && fin ? " " : "") + fin).trimStart(); if (interimEl) interimEl.textContent = interim; field.dispatchEvent(new Event("input")); },
+    onUpdate: () => {},
     onState: (st, text) => {
-      btn.classList.toggle("live", st === "listening"); btn.classList.toggle("busy", st === "processing");
-      btn.innerHTML = st === "listening" ? icon("stop") : st === "processing" ? '<span class="spin"></span>' : icon("mic");
-      if (interimEl && st !== "listening") interimEl.textContent = st === "processing" ? "Transcribing…" : "";
-      if (st === "idle") onFinal?.(text);
+      btn?.classList.toggle("mic-live", st === "listening"); btn?.classList.toggle("listening", st === "listening");
+      if (st === "processing" && btn) btn.dataset.busy = "1";
+      if (st === "idle") { if (btn) delete btn.dataset.busy; activeDictation = null; if (text) onResult(text.trim()); onDone?.(); }
     },
     onError: (m) => toast(m),
   });
-  btn.onclick = () => { if (!d.active) base = field.value.trim(); d.toggle(S.lang); };
-  onCleanup(() => d.active && d.stop());
-  return d;
+  activeDictation = d;
+  d.start(lang2());
 }
 
-// ---------- LOCK ----------
-async function renderLock() {
-  const p = S.profile;
-  let step = p ? "unlock" : "name", name = "", first = "", pin = "", fails = 0, lockedUntil = 0;
-  const draw = () => {
-    if (step === "name") {
-      app.innerHTML = `<div class="lock"><div class="logo"></div><h1>Voice Diary</h1>
-        <p class="muted">Your Tamil + English diary. Let's set it up.<br><span class="ta">உங்கள் டைரி — தொடங்குவோம்.</span></p>
-        <div class="card" style="width:100%;text-align:left;margin-top:18px"><label class="field" for="nm" style="margin-top:0">Your name</label>
-        <input id="nm" type="text" autocomplete="name" placeholder="e.g. Shyam" maxlength="40" value="${esc(name)}">
-        <button class="btn primary block" id="next" style="margin-top:14px">Continue</button></div>
-        <p class="muted small" style="margin-top:18px">Your diary is stored only in this browser on this device.</p></div>`;
-      const nm = $("#nm"); nm.focus();
-      const next = () => { name = nm.value.trim(); if (!name) return nm.focus(); step = "pin"; draw(); };
-      $("#next").onclick = next; nm.onkeydown = (e) => e.key === "Enter" && next();
-      return;
-    }
-    const title = step === "pin" ? "Create a 4-digit PIN" : step === "confirm" ? "Re-enter your PIN" : `Welcome back, ${esc(p.name)}`;
-    const sub = step === "pin" ? "You'll use it to unlock your diary." : step === "confirm" ? "Type the same PIN again to confirm." : "Enter your PIN to unlock";
-    const fp = step === "unlock" && p.credId;
-    app.innerHTML = `<div class="lock"><div class="logo"></div><h1>${title}</h1><p class="muted" style="margin:0">${sub}</p>
-      <div class="dots" id="dots">${[0, 1, 2, 3].map((i) => `<i class="${i < pin.length ? "on" : ""}"></i>`).join("")}</div><div class="err" id="err"></div>
-      <div class="keypad">${[1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => `<button data-k="${n}">${n}</button>`).join("")}
-      ${fp ? `<button class="fn" data-k="fp" aria-label="Use fingerprint">${icon("finger", 30)}</button>` : step !== "unlock" ? `<button class="fn" data-k="back" aria-label="Back">${icon("left", 28)}</button>` : '<button class="blank"></button>'}
-      <button data-k="0">0</button><button class="fn" data-k="del" aria-label="Delete">⌫</button></div>
-      ${step === "unlock" ? '<button class="btn ghost sm" id="forgot" style="margin-top:22px">Forgot PIN?</button>' : ""}</div>`;
-    $(".keypad").onclick = (e) => { const b = e.target.closest("button[data-k]"); if (b) key(b.dataset.k); };
-    $("#forgot") && ($("#forgot").onclick = async () => {
-      if (confirm("There's no PIN recovery: your diary is stored only in this browser. Erase ALL diary data on this device and start again?")) { await db.clearAll(); sessionStorage.clear(); location.reload(); }
+// ---------- NoteComposer (ui/screens/Composer.kt) ----------
+function composer({ id, placeholder, sendLabel = "Save", autoSendVoice = false, showCleanup = true, showLang = true, leading = "", onSend }) {
+  const html = `<div class="composer" id="${id}">
+    <div class="toprow ${showLang ? "" : "hidden"}">${showLang ? langToggle() : ""}<span class="grow"></span><span class="tidy"></span></div>
+    <div class="main">${leading}
+      <div class="input-pill"><textarea rows="1" placeholder="${esc(placeholder)}" aria-label="${esc(placeholder)}"></textarea>
+        <button class="pill-mic" aria-label="Speak">${ms("mic")}</button></div>
+      <button class="send-btn" disabled aria-label="${sendLabel}">${ms("send", 20)}</button></div></div>`;
+  const mount = (root) => {
+    const el = $(`#${id}`, root), ta = $("textarea", el), send = $(".send-btn", el), tidy = $(".tidy", el), top = $(".toprow", el);
+    let fromVoice = false, cleaning = false;
+    const sync = () => {
+      const has = ta.value.trim().length > 0;
+      send.disabled = !has;
+      ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, 110) + "px";
+      if (showCleanup) {
+        tidy.innerHTML = has ? (cleaning ? '<span class="spinner"></span>' : `<button class="icon-btn" style="width:28px;height:28px" aria-label="AI clean-up">${ms("auto_awesome", 22, 'style="color:var(--primary)"')}</button>`) : "";
+        top.classList.toggle("hidden", !showLang && !has);
+      }
+    };
+    ta.addEventListener("input", sync);
+    ta.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && window.matchMedia("(pointer:fine)").matches) { e.preventDefault(); if (!send.disabled) send.click(); } });
+    tidy.addEventListener("click", async (e) => {
+      if (!e.target.closest("button")) return;
+      if (!ai.hasKey) return toast("Add a Groq API key in Settings to use AI clean-up");
+      cleaning = true; sync();
+      try { const t = await aiCleanup(ta.value); if (t) ta.value = t; } catch (err) { toast(err.message || "AI clean-up failed"); }
+      cleaning = false; sync();
     });
-    if (fp && !draw.triedFp) { draw.triedFp = true; setTimeout(() => key("fp"), 250); }
+    $(".pill-mic", el).onclick = (e) => listen(e.currentTarget, (heard) => {
+      if (autoSendVoice) onSend(heard, true);
+      else { ta.value = ta.value.trim() ? `${ta.value.trim()} ${heard}` : heard; fromVoice = true; sync(); }
+    });
+    send.onclick = () => { const t = ta.value.trim(); if (!t) return; onSend(t, fromVoice); ta.value = ""; fromVoice = false; sync(); };
+    mountLang(el); sync();
+    return { focus: () => ta.focus(), el };
   };
-  const err = (m) => { $("#err").textContent = m; const d = $("#dots"); d.classList.remove("shake"); void d.offsetWidth; d.classList.add("shake"); };
-  const key = async (k) => {
-    if (k === "fp") { if (await webauthnVerify()) return unlock(); return err("Fingerprint didn't work — use your PIN."); }
-    if (k === "back") { step = step === "confirm" ? "pin" : "name"; pin = ""; return draw(); }
-    if (k === "del") { pin = pin.slice(0, -1); return draw(); }
-    if (pin.length >= 4) return;
-    pin += k; draw();
-    if (pin.length < 4) return;
-    if (step === "pin") { first = pin; pin = ""; step = "confirm"; return draw(); }
-    await new Promise((r) => setTimeout(r, 120));
-    if (step === "confirm") {
-      if (pin !== first) { pin = ""; step = "pin"; draw(); return err("PINs didn't match. Try again."); }
-      const salt = b64(crypto.getRandomValues(new Uint8Array(16)));
-      S.profile = { name, salt, pinHash: await hashPin(pin, salt), createdAt: Date.now() };
-      await db.kv.set("profile", S.profile);
-      navigator.storage?.persist?.();
-      toast(`Welcome, ${name}!`);
-      return unlock();
-    }
-    if (Date.now() < lockedUntil) { pin = ""; draw(); return err(`Too many tries. Wait ${Math.ceil((lockedUntil - Date.now()) / 1000)}s.`); }
-    if ((await hashPin(pin, p.salt)) === p.pinHash) return unlock();
-    pin = ""; fails++; draw();
-    if (fails >= 5) { lockedUntil = Date.now() + 30000; fails = 0; return err("Too many wrong PINs. Wait 30 seconds."); }
-    err("Wrong PIN");
-  };
-  const onKey = (e) => { if (!$(".keypad")) return document.removeEventListener("keydown", onKey); if (/^\d$/.test(e.key)) key(e.key); else if (e.key === "Backspace") key("del"); };
-  document.addEventListener("keydown", onKey);
-  draw();
+  return { html, mount };
 }
-function unlock() { S.unlocked = true; sessionStorage.setItem("vd-unlocked", "1"); render(); }
-function lockNow() { S.unlocked = false; sessionStorage.removeItem("vd-unlocked"); stopSpeaking(); render(); }
-// auto-lock after 5 minutes in the background
-let hiddenAt = 0;
-document.addEventListener("visibilitychange", () => { if (document.hidden) hiddenAt = Date.now(); else if (hiddenAt && Date.now() - hiddenAt > 5 * 60000 && S.unlocked) lockNow(); });
 
-// ---------- WebAuthn (fingerprint / device unlock; local gate only) ----------
-const webauthnAvailable = async () => !!(window.PublicKeyCredential && (await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable?.().catch(() => false)));
-async function webauthnRegister() {
+// ---------- PIN hashing + WebAuthn ----------
+const bufHex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
+const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+const hashPin = async (pin, salt) => bufHex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${salt}:${pin}:voice-diary`)));
+const bioAvailable = async () => !!(window.PublicKeyCredential && (await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable?.().catch(() => false)));
+async function bioRegister() {
   const cred = await navigator.credentials.create({ publicKey: {
     challenge: crypto.getRandomValues(new Uint8Array(32)), rp: { name: "Voice Diary" },
     user: { id: crypto.getRandomValues(new Uint8Array(16)), name: S.profile.name, displayName: S.profile.name },
@@ -196,478 +192,735 @@ async function webauthnRegister() {
     authenticatorSelection: { authenticatorAttachment: "platform", userVerification: "required", residentKey: "discouraged" }, timeout: 60000 } });
   S.profile.credId = b64(cred.rawId); await db.kv.set("profile", S.profile);
 }
-async function webauthnVerify() {
+async function bioVerify() {
   try {
-    const a = await navigator.credentials.get({ publicKey: { challenge: crypto.getRandomValues(new Uint8Array(32)),
-      allowCredentials: [{ type: "public-key", id: unb64(S.profile.credId) }], userVerification: "required", timeout: 60000 } });
-    return !!a;
+    return !!(await navigator.credentials.get({ publicKey: { challenge: crypto.getRandomValues(new Uint8Array(32)),
+      allowCredentials: [{ type: "public-key", id: unb64(S.profile.credId) }], userVerification: "required", timeout: 60000 } }));
   } catch { return false; }
 }
 
-// ---------- HOME ----------
+// ---------- LockScreen.kt ----------
+const pinDots = (n, err) => `<div class="pin-dots ${err ? "err" : ""}">${[0, 1, 2, 3].map((i) => `<i class="${i < n ? "on" : ""}"></i>`).join("")}</div>`;
+const pinPad = (bio, enabled = true) => `<div class="pinpad">${[[1, 2, 3], [4, 5, 6], [7, 8, 9]].map((r) => `<div class="r">${r.map((d) => `<button class="key" data-k="${d}" ${enabled ? "" : "disabled"}>${d}</button>`).join("")}</div>`).join("")}
+  <div class="r">${bio ? `<button class="key icon" data-k="bio" aria-label="Use fingerprint">${ms("fingerprint", 28)}</button>` : '<span class="key blank"></span>'}
+  <button class="key" data-k="0" ${enabled ? "" : "disabled"}>0</button><button class="key icon" data-k="del" aria-label="Delete">${ms("backspace", 28)}</button></div></div>`;
+function renderLock() {
+  onChanged = null;
+  const app = $("#app");
+  const st = { step: 0, name: "", pin1: "", pin2: "", pin: "", error: null, fails: 0, lockedUntil: 0 };
+  const setup = !S.profile;
+  const frame = (inner) => `<div class="lock"><div class="lock-inner"><div class="lock-logo">${ms("menu_book", 44)}</div><div style="height:18px"></div>
+    <div class="headlineMedium ink">Voice Diary</div><div class="bodyMedium pencil">Your private page, every day</div><div style="height:28px"></div>${inner}</div></div>`;
+  const draw = (shake) => {
+    if (setup && st.step === 0) {
+      app.innerHTML = frame(`<div class="titleMedium ink">Welcome! Let's lock your diary.</div><div style="height:16px"></div>
+        <div class="otf" style="width:100%;--otf-r:16px"><input id="nm" type="text" placeholder=" " autocomplete="name" maxlength="40" value="${esc(st.name)}"><label for="nm">Your name / உங்கள் பெயர்</label></div>
+        ${st.error ? `<div class="bodyMedium danger" style="padding-top:8px;align-self:flex-start">${esc(st.error)}</div>` : ""}<div style="height:20px"></div>
+        <button class="btn btn-filled wide-btn" id="cont">Continue</button>
+        <div class="bodySmall pencil" style="padding-top:16px">You can also unlock with your fingerprint next time (if your phone has one enrolled).</div>`);
+      const nm = $("#nm"); nm.focus();
+      nm.oninput = () => { st.name = nm.value; if (st.error) { st.error = null; } };
+      const cont = () => { st.name = nm.value; if (!st.name.trim()) { st.error = "Please enter your name"; draw(); } else { st.step = 1; st.error = null; draw(); } };
+      $("#cont").onclick = cont; nm.onkeydown = (e) => e.key === "Enter" && cont();
+      return;
+    }
+    if (setup) {
+      const first = st.step === 1;
+      app.innerHTML = frame(`<div class="titleMedium ink">${first ? "Choose a 4-digit PIN" : "Enter the PIN again"}</div>
+        ${pinDots((first ? st.pin1 : st.pin2).length, !!st.error)}<div class="bodySmall danger" style="min-height:18px">${esc(st.error || " ")}</div><div style="height:8px"></div>
+        ${pinPad(false)}<button class="btn btn-text" id="bk" style="margin-top:8px">Back</button>`);
+      $("#bk").onclick = () => { Object.assign(st, { step: 0, pin1: "", pin2: "", error: null }); draw(); };
+    } else {
+      const waiting = Date.now() < st.lockedUntil;
+      app.innerHTML = frame(`<div class="titleLarge ink">Welcome back, ${esc(S.profile.name)}</div>
+        <div class="bodyMedium pencil">${waiting ? `Wait ${Math.floor((st.lockedUntil - Date.now()) / 1000) + 1}s` : "Enter PIN"}</div>
+        ${pinDots(st.pin.length, !!st.error)}<div class="bodySmall danger" style="min-height:18px">${esc(st.error || " ")}</div><div style="height:8px"></div>${pinPad(!!S.profile.credId, !waiting)}`);
+    }
+    if (shake) $(".pin-dots").classList.add("shake");
+    $(".pinpad").onclick = (e) => { const b = e.target.closest("[data-k]"); if (b && !b.disabled) key(b.dataset.k); };
+  };
+  const key = async (k) => {
+    if (k === "bio") { if (await bioVerify()) unlock(); return; }
+    if (setup) {
+      const first = st.step === 1, cur = first ? "pin1" : "pin2";
+      st.error = null;
+      if (k === "del") st[cur] = st[cur].slice(0, -1); else if (st[cur].length < 4) st[cur] += k;
+      if (first && st.pin1.length === 4) st.step = 2;
+      else if (!first && st.pin2.length === 4) {
+        if (!/^\d{4}$/.test(st.pin1)) { Object.assign(st, { error: "PIN must be exactly 4 digits", pin1: "", pin2: "", step: 1 }); return draw(true); }
+        if (st.pin1 !== st.pin2) { Object.assign(st, { error: "PINs don't match — try again", pin1: "", pin2: "", step: 1 }); return draw(true); }
+        const salt = b64(crypto.getRandomValues(new Uint8Array(16)));
+        S.profile = { name: st.name.trim(), salt, pinHash: await hashPin(st.pin1, salt), createdAt: Date.now() };
+        await db.kv.set("profile", S.profile);
+        navigator.storage?.persist?.();
+        unlock();
+        // Like the app's BiometricPrompt: offer fingerprint unlock for next time when the device supports it.
+        if (await bioAvailable()) bioRegister().catch(() => {});
+        return;
+      }
+      return draw();
+    }
+    if (Date.now() < st.lockedUntil) return;
+    st.error = null;
+    if (k === "del") { st.pin = st.pin.slice(0, -1); return draw(); }
+    if (st.pin.length >= 4) return;
+    st.pin += k; draw();
+    if (st.pin.length === 4) {
+      if ((await hashPin(st.pin, S.profile.salt)) === S.profile.pinHash) return unlock();
+      st.fails++; st.pin = "";
+      if (st.fails % 5 === 0) {
+        st.lockedUntil = Date.now() + 30000; st.error = "Too many wrong PINs. Wait 30 seconds.";
+        const t = setInterval(() => { if (!$(".pinpad")) return clearInterval(t); draw(); if (Date.now() >= st.lockedUntil) clearInterval(t); }, 500);
+      } else st.error = `Wrong PIN (${5 - (st.fails % 5)} tries left)`;
+      draw(true);
+    }
+  };
+  const onKey = (e) => {
+    if (!$(".pinpad")) { if (!$(".lock")) document.removeEventListener("keydown", onKey); return; }
+    if (/^\d$/.test(e.key)) key(e.key); else if (e.key === "Backspace") key("del");
+  };
+  document.addEventListener("keydown", onKey);
+  draw();
+  if (!setup && S.profile.credId) setTimeout(() => key("bio"), 300); // LaunchedEffect(Unit) { showBiometric() }
+}
+function unlock() { S.unlocked = true; sessionStorage.setItem("vd-unlocked", "1"); render(); }
+function lockNow() { S.unlocked = false; sessionStorage.removeItem("vd-unlocked"); stopSpeaking(); render(); }
+let hiddenAt = 0;
+document.addEventListener("visibilitychange", () => { if (document.hidden) hiddenAt = Date.now(); else if (S.unlocked && hiddenAt && Date.now() - hiddenAt > 5 * 60000) lockNow(); });
+
+// ---------- MonthCalendar (HomeScreen.kt) ----------
+function monthCalendar(month, marked, selected) {
+  const y = month.getFullYear(), m = month.getMonth(), len = new Date(y, m + 1, 0).getDate();
+  const lead = (new Date(y, m, 1).getDay() + 6) % 7, rows = Math.ceil((lead + len) / 7), t = todayIso();
+  let cells = "";
+  for (let i = 0; i < rows * 7; i++) {
+    const idx = i - lead;
+    if (idx < 0 || idx >= len) { cells += '<div class="cal-cell"></div>'; continue; }
+    const k = iso(new Date(y, m, idx + 1)), has = marked.has(k);
+    cells += `<div class="cal-cell"><button class="cal-day ${k === t ? "today" : ""} ${k === selected && k !== t ? "sel" : ""} ${has ? "has" : ""}" data-pick="${k}" aria-label="${k}">
+      <span class="bodyMedium" style="font-weight:inherit">${idx + 1}</span><span class="dot"></span></button></div>`;
+  }
+  return `<div class="cal-head"><button class="icon-btn" data-cal="-1" aria-label="Previous month">${ms("chevron_left")}</button>
+    <div class="t titleMedium ink" data-cal="0">${MON[m]} ${y}</div><button class="icon-btn" data-cal="1" aria-label="Next month">${ms("chevron_right")}</button></div>
+    <div class="cal-dow">${["M", "T", "W", "T", "F", "S", "S"].map((l) => `<div class="labelMedium">${l}</div>`).join("")}</div>
+    <div class="cal-row">${cells}</div>`;
+}
+function bindCalendar(el, getMonth, setMonth, marked, onPick, selected) {
+  const draw = () => { el.innerHTML = monthCalendar(getMonth(), marked, selected?.()); };
+  el.onclick = (e) => {
+    const c = e.target.closest("[data-cal]"), p = e.target.closest("[data-pick]");
+    if (c) { const v = +c.dataset.cal, mo = getMonth(); setMonth(v === 0 ? new Date(today().getFullYear(), today().getMonth(), 1) : new Date(mo.getFullYear(), mo.getMonth() + v, 1)); draw(); }
+    if (p) onPick(p.dataset.pick, draw);
+  };
+  draw();
+}
+/** Material DatePickerDialog equivalent built from the same month grid. */
+function datePicker(initialIso, confirmLabel, onConfirm) {
+  let sel = initialIso || todayIso(); const d0 = fromIso(sel);
+  let month = new Date(d0.getFullYear(), d0.getMonth(), 1);
+  const dlg = alertDialog({ body: `<div class="dp-head"><div class="labelLarge pencil">Select date</div><div class="headlineSmall ink" id="dpH" style="margin-top:20px"></div></div><div id="dpCal"></div>`,
+    buttons: [{ label: "Cancel", onClick: (c) => c() }, { label: confirmLabel, onClick: (c) => { c(); onConfirm(sel); } }] });
+  const head = () => { $("#dpH", dlg.el).textContent = D.short(fromIso(sel)).replace(/ \d{4}$/, ""); };
+  bindCalendar($("#dpCal", dlg.el), () => month, (m) => { month = m; }, new Set(), (k, redraw) => { sel = k; head(); redraw(); }, () => sel);
+  head();
+}
+
+// ---------- HomeScreen.kt ----------
+const greeting = () => { const h = new Date().getHours(); return h >= 4 && h <= 11 ? "Good morning" : h >= 12 && h <= 16 ? "Good afternoon" : "Good evening"; };
 async function renderHome() {
-  const m = shell("Voice Diary", "", "home");
-  const sum = await db.dateSummary();
-  if (!m.isConnected) return; // a newer view replaced this one while loading
-  const t = today(), h = new Date().getHours();
-  const greet = h < 12 ? "Good morning" : h < 17 ? "Good afternoon" : "Good evening";
-  const tSum = sum.get(todayIso());
-  const dates = [...sum.values()].sort((a, b) => b.date.localeCompare(a.date));
-  const total = dates.reduce((n, d) => n + d.count, 0);
-  m.innerHTML = `
-    <div class="hello"><p class="muted" style="margin:0">${greet} · <span class="ta">வணக்கம்</span></p><h2>${esc(S.profile.name)}</h2></div>
-    <div class="card today-card" data-go="day/${todayIso()}" style="margin-top:14px">
-      <div class="big">${t.getDate()}</div>
-      <div class="grow"><div style="font-weight:700">${t.toLocaleDateString("en-IN", { weekday: "long" })} · ${t.toLocaleDateString("en-IN", { month: "long", year: "numeric" })}</div>
-      <div class="ta" style="opacity:.85;font-size:14px">${fmtTamil(todayIso())}</div>
-      <div style="opacity:.9;font-size:14px;margin-top:2px">${tSum ? `${tSum.count} entr${tSum.count === 1 ? "y" : "ies"} today` : "Nothing written yet today"}</div></div>
-      <span class="btn sm">Open ${icon("right", 18)}</span>
-    </div>
-    <div class="card" style="margin-top:12px" id="calCard"></div>
-    <div class="section-title"><span>Pages with entries</span><span>${dates.length} days · ${total} entries</span></div>
-    <div class="card" style="padding:6px">${dates.length ? dates.map((d) => {
-      const dd = fromIso(d.date);
-      return `<div class="date-row" data-go="day/${d.date}"><div class="date-badge"><b>${dd.getDate()}</b><span>${dd.toLocaleDateString("en-IN", { month: "short" })}</span></div>
-        <div class="grow"><div style="font-weight:600">${relLabel(d.date) ? relLabel(d.date) + " · " : ""}${dd.toLocaleDateString("en-IN", { weekday: "long", year: "numeric" })}</div>
-        <div class="preview ${containsTamil(d.preview) ? "ta" : ""}">${esc(d.preview || [...d.types].join(", "))}</div></div>
-        <span class="chip accent">${d.count}</span></div>`;
-    }).join("") : `<div class="empty">${icon("book", 36)}<div>No entries yet. Open today's page or tap the mic and say<br><em>"Save this in today: reached Madurai"</em>.</div></div>`}</div>`;
-  const drawCal = () => {
-    const mo = S.calMonth, start = new Date(mo.getFullYear(), mo.getMonth(), 1), off = (start.getDay() + 6) % 7;
-    const cells = []; for (let i = 0; i < 42; i++) cells.push(addDays(start, i - off));
-    $("#calCard").innerHTML = `<div class="cal-head"><button class="icon-btn" id="pm" aria-label="Previous month">${icon("left")}</button>
-      <strong>${mo.toLocaleDateString("en-IN", { month: "long", year: "numeric" })}</strong>
-      <button class="icon-btn" id="nm" aria-label="Next month">${icon("right")}</button></div>
-      <div class="cal">${["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"].map((d) => `<div class="dow">${d}</div>`).join("")}
-      ${cells.map((d) => { const k = iso(d); return `<button data-go="day/${k}" class="${d.getMonth() !== mo.getMonth() ? "out" : ""} ${k === todayIso() ? "today" : ""} ${sum.has(k) ? "has" : ""}" aria-label="${fmtLong(k)}">${d.getDate()}</button>`; }).join("")}</div>`;
-    $("#pm").onclick = () => { S.calMonth = new Date(mo.getFullYear(), mo.getMonth() - 1, 1); drawCal(); };
-    $("#nm").onclick = () => { S.calMonth = new Date(mo.getFullYear(), mo.getMonth() + 1, 1); drawCal(); };
+  const app = $("#app");
+  if (!S.calMonth) S.calMonth = new Date(today().getFullYear(), today().getMonth(), 1);
+  app.innerHTML = `<div class="screen"><div class="scroll" id="homeScroll"></div>${bottomBar("home")}</div>`;
+  const sc = $("#homeScroll");
+  const draw = async () => {
+    const sums = await db.summaries();
+    if (!sc.isConnected) return;
+    const marked = new Set(sums.map((s) => s.date));
+    const top = sc.scrollTop;
+    sc.innerHTML = `
+      <div class="home-head"><div class="grow"><div class="labelMedium pencil">${D.long(today())}</div>
+        <div class="headlineMedium ink pre">${S.profile.name ? `${greeting()},\n${esc(S.profile.name)}` : "My Diary"}</div></div>
+        <button class="today-pill" data-go="day/${todayIso()}">${ms("menu_book", 18)}<span class="labelLarge">Today</span></button></div>
+      <div class="soft-card cal-card"><div class="inner" id="cal"></div></div>
+      <div class="titleMedium ink" style="padding:12px 20px 6px">Recent pages${sums.length ? ` · ${sums.length}` : ""}</div>
+      ${sums.length ? "" : emptyHint("Your diary is empty. Tap a date, use the mic button, or take a photo to write your first page.")}
+      ${sums.map((s) => { const d = fromIso(s.date); return `<div class="soft-card click" style="margin:6px 16px" data-go="day/${s.date}"><div class="row" style="padding:14px">
+        <div class="day-badge"><b>${d.getDate()}</b><span>${MON[d.getMonth()].slice(0, 3).toUpperCase()}</span></div>
+        <div class="grow" style="margin-left:14px"><div class="titleSmall ink ell">${D.rel(d) ? D.rel(d) + " · " : ""}${WD[d.getDay()]} · ${D.weekdayTamil(d)}</div>
+          <div class="bodyMedium pencil clamp2">${esc(s.preview ?? "Media only")}</div>
+          <div class="row labelSmall" style="padding-top:6px;gap:10px"><span class="maroon">${s.count} entr${s.count === 1 ? "y" : "ies"}</span>
+            ${s.photos ? `<span class="pencil">📷 ${s.photos}</span>` : ""}${s.locations ? `<span class="pencil">📍 ${s.locations}</span>` : ""}${s.files ? `<span class="pencil">📎 ${s.files}</span>` : ""}</div></div>
+        ${ms("chevron_right", 24, 'style="color:var(--pencil)"')}</div></div>`; }).join("")}
+      <div style="height:24px"></div>`;
+    bindCalendar($("#cal", sc), () => S.calMonth, (m) => { S.calMonth = m; }, marked, (k) => go(`day/${k}`));
+    sc.scrollTop = top;
   };
-  drawCal();
+  onChanged = draw;
+  await draw();
 }
 
-// ---------- DAY PAGE ----------
-const KIND = { text: ["text", "Note"], photo: ["image", "Photo"], audio: ["wave", "Voice message"], video: ["video", "Video"], document: ["file", "Document"], location: ["pin", "Location"] };
-function entryHtml(e) {
-  const [ic, label] = KIND[e.type] || KIND.text;
-  const ta = containsTamil(e.content) ? "ta" : "";
-  let media = "";
-  if (e.type === "photo" && e.blob) media = `<div class="media"><img src="${objUrl(e.blob)}" alt="${esc(e.content || "Photo")}" loading="lazy"></div>`;
-  if (e.type === "video" && e.blob) media = `<div class="media"><video src="${objUrl(e.blob)}" controls playsinline preload="metadata"></video></div>`;
-  if (e.type === "audio" && e.blob) media = `<audio src="${objUrl(e.blob)}" controls preload="metadata"></audio>` +
-    (e.transcript ? `<div class="transcript ${containsTamil(e.transcript) ? "ta" : ""}">${esc(e.transcript)}</div>` : e.transcribing ? `<div class="muted small" style="margin-top:6px">Transcribing…</div>` :
-      `<button class="btn soft sm" data-tr="${e.id}" style="margin-top:8px">${icon("text", 16)} Transcribe</button>`);
-  if (e.type === "document" && e.blob) {
-    const ext = (e.fileName || "").split(".").pop().slice(0, 4) || "file", u = objUrl(e.blob);
-    media = `<div class="doc"><div class="ext">${esc(ext)}</div><div class="grow"><div style="font-weight:600;word-break:break-all">${esc(e.fileName)}</div><div class="muted small">${fmtSize(e.size)}</div></div>
-      <a class="icon-btn" href="${u}" target="_blank" rel="noopener" aria-label="Open">${icon("ext", 20)}</a><a class="icon-btn" href="${u}" download="${esc(e.fileName)}" aria-label="Download">${icon("download", 20)}</a></div>`;
+// ---------- entry cards (ui/components/EntryCard.kt + MediaViews.kt) ----------
+const urlCache = new Map();
+const blobUrl = (e, key = "blob") => { const k = `${e.id}:${key}:${e.updatedAt}`; if (!urlCache.has(k)) urlCache.set(k, URL.createObjectURL(e[key])); return urlCache.get(k); };
+const clearUrls = () => { urlCache.forEach((u) => URL.revokeObjectURL(u)); urlCache.clear(); };
+const mapTile = () => `<div class="map-tile"><svg width="72" height="72" viewBox="0 0 72 72" aria-hidden="true">
+  <line x1="0" y1="25.2" x2="72" y2="44.6" stroke="var(--paper)" stroke-width="3.4"/><line x1="21.6" y1="0" x2="39.6" y2="72" stroke="var(--paper)" stroke-width="2.6"/>
+  <line x1="0" y1="61.2" x2="72" y2="56.2" stroke="var(--paper)" stroke-width="1.9"/></svg>${ms("location_on", 34)}</div>`;
+const caption = (t) => (t ? `<div class="bodyLarge ink caption pre">${esc(t)}</div>` : "");
+function entryCard(e) {
+  let body = "";
+  switch (e.type) {
+    case "PHOTO": body = (e.blob ? `<img class="entry-photo" data-photo="${e.id}" src="${blobUrl(e)}" alt="${esc(e.content)}" loading="lazy">` : "") + caption(e.content); break;
+    case "AUDIO": body = `<div class="media-box audio-box"><div class="audio-player" data-audio="${e.id}">
+        <button class="play" aria-label="Play">${ms("play_arrow")}</button><input class="slider" type="range" min="0" max="1000" value="0" aria-label="Seek">
+        <span class="time">0:00 / ${mmss(e.durationMs)}</span></div></div>` + caption(e.content) +
+      (e.transcript && e.transcript !== e.content ? `<div class="bodyMedium pencil transcript pre">“${esc(e.transcript)}”</div>` : ""); break;
+    case "VIDEO": body = `<div class="video-box" data-video="${e.id}">${e.thumb ? `<img src="${blobUrl(e, "thumb")}" alt="">` : ""}
+        <div class="play">${ms("play_arrow", 32)}</div><span class="dur">${mmss(e.durationMs)}</span></div>` + caption(e.content); break;
+    case "DOCUMENT": { const k = docKind(e.fileName, e.mimeType); body = `<div class="media-box doc-row" data-doc="${e.id}">
+        <div class="file-badge" style="background:${BADGE[k] || "var(--ink)"}"><i></i><span ${!BADGE[k] ? 'style="color:var(--paper)"' : ""}>${k}</span></div>
+        <div class="grow"><div class="titleSmall ink clamp2" style="word-break:break-word">${esc(e.fileName || "Document")}</div><div class="labelSmall pencil">${humanSize(e.fileSize)} · tap to open</div></div></div>` + caption(e.content); break; }
+    case "LOCATION": { const u = mapsUrl(e); body = `<div class="media-box loc-row">${mapTile()}<div class="grow"><div class="titleSmall ink">${esc(e.content || "Location")}</div>
+        ${e.address ? `<div class="bodySmall pencil clamp3">${esc(e.address)}</div>` : ""}
+        ${u ? `<a class="maps-chip" href="${u}" target="_blank" rel="noopener">${ms("map", 14)}<span class="labelMedium">Open in Maps</span></a>` : ""}</div></div>`; break; }
+    default: body = `<div class="bodyLarge ink pre">${esc(e.content)}</div>`;
   }
-  if (e.type === "location") media = `<div class="doc"><div class="kind" style="width:44px;height:44px;border-radius:12px;background:var(--accent);color:#fff;display:grid;place-items:center">${icon("pin")}</div>
-    <div class="grow"><div style="font-weight:600">${esc(e.label || "Saved location")}</div><div class="small">${esc(e.address || "")}</div><div class="muted small">${e.lat}, ${e.lng}${e.accuracy ? ` · ±${e.accuracy} m` : ""}</div></div></div>
-    <a class="btn soft sm" href="${mapsUrl(e)}" target="_blank" rel="noopener" style="margin-top:8px">${icon("ext", 16)} Open in Google Maps</a>`;
-  const showContent = e.content && !(e.type === "location" && e.content === e.label);
-  return `<div class="card entry" data-id="${e.id}"><div class="kind">${icon(ic, 20)}</div><div class="body">
-    <div class="meta"><span>${label}</span><span>·</span><span>${fmtTime(e.createdAt)}</span>${e.durationMs ? `<span>· ${fmtDur(e.durationMs)}</span>` : ""}${e.via === "assistant" ? `<span class="chip accent">${icon("sparkle", 12)} AI</span>` : ""}
-      <span class="acts"><button class="icon-btn" data-edit="${e.id}" aria-label="Edit">${icon("edit", 17)}</button><button class="icon-btn" data-del="${e.id}" aria-label="Delete">${icon("trash", 17)}</button></span></div>
-    ${showContent ? `<div class="content ${ta}">${esc(e.content)}</div>` : ""}${media}</div></div>`;
+  return `<div class="soft-card entry" data-id="${e.id}"><div class="inner"><div class="hdr">${iconTile(TYPE_ICON[e.type] || "edit_note", 28)}
+    <span class="labelMedium maroon">${TYPE_LABEL[e.type] || "Note"}</span><span class="grow"></span><span class="labelSmall pencil">${timeFmt(e.createdAt)}</span></div>
+    <div style="height:10px"></div>${body}</div></div>`;
 }
 
-async function renderDay(date) {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date || "")) return go(`day/${todayIso()}`);
-  S.lastDate = date;
-  const d = fromIso(date), rel = relLabel(date);
-  const m = shell("Diary", "", "day");
-  m.innerHTML = `
-    <div class="card">
-      <div class="day-head"><div class="day-num">${d.getDate()}</div><div class="day-meta grow">
-        <h2>${d.toLocaleDateString("en-IN", { weekday: "long" })}${rel ? ` <span class="chip accent">${rel}</span>` : ""}</h2>
-        <div class="muted">${d.toLocaleDateString("en-IN", { month: "long", year: "numeric" })} · <span class="ta">${fmtTamil(date)}</span></div></div>
-        <label class="icon-btn" aria-label="Pick a date" style="position:relative">${icon("calendar")}<input type="date" id="pick" value="${date}" style="position:absolute;inset:0;opacity:0;width:100%"></label></div>
-      <div class="day-nav"><button class="btn sm" data-go="day/${iso(addDays(d, -1))}">${icon("left", 18)} Prev</button>
-        <button class="btn sm soft" data-go="day/${todayIso()}">Today</button>
-        <button class="btn sm" data-go="day/${iso(addDays(d, 1))}">Next ${icon("right", 18)}</button></div>
-    </div>
-    <div id="banner"></div>
-    <div class="card composer" style="margin-top:12px">
-      <textarea id="note" placeholder="Write or speak… எழுதுங்கள் அல்லது பேசுங்கள்…" aria-label="New note"></textarea>
-      <div class="interim" id="interim"></div>
-      <div class="tools">${langSeg()}<button class="mic" id="mic" aria-label="Dictate">${icon("mic")}</button>
-        <span class="grow"></span>
-        <button class="btn soft sm" id="askAi" title="Ask the AI assistant (uses this page's date)">${icon("sparkle", 16)} Ask AI</button>
-        <button class="btn primary sm" id="saveNote">Save</button></div>
-    </div>
-    <div class="attach-grid" style="margin-top:12px">
-      <button id="aCam">${icon("camera")}Camera</button><button id="aGal">${icon("image")}Gallery</button><button id="aVoice">${icon("wave")}Voice msg</button>
-      <button id="aVid">${icon("video")}Video</button><button id="aDoc">${icon("file")}Document</button><button id="aLoc">${icon("pin")}Location</button>
-    </div>
-    <input type="file" id="fCam" accept="image/*" capture="environment" class="hidden">
-    <input type="file" id="fGal" accept="image/*" multiple class="hidden">
-    <input type="file" id="fVid" accept="video/*" class="hidden">
-    <input type="file" id="fDoc" accept=".pdf,.doc,.docx,.xls,.xlsx,.csv,.ppt,.pptx,.txt,.rtf,.odt,.ods,.odp,.zip,.json,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.*,application/vnd.ms-excel,application/vnd.ms-powerpoint,text/*,*/*" multiple class="hidden">
-    <div class="section-title"><span>Entries</span><span id="count"></span></div>
-    <div class="stack" id="entries"></div>`;
-  $("#pick").onchange = (e) => e.target.value && go(`day/${e.target.value}`);
-  bindLangSeg(m);
-  const note = $("#note");
-  bindMic($("#mic"), note, $("#interim"));
-  $("#saveNote").onclick = async () => {
-    const text = note.value.trim(); if (!text) return note.focus();
-    await db.addEntry({ date, type: "text", content: text }); note.value = ""; toast("Saved"); drawEntries();
-  };
-  $("#askAi").onclick = async () => {
-    const text = note.value.trim(); if (!text) { toast("Type or speak a request first, e.g. \"save my location as hotel\""); return note.focus(); }
-    const b = $("#askAi"); b.disabled = true; b.innerHTML = '<span class="spin"></span>';
-    const r = await assistant.ask(text, date, S.model);
-    S.chat.push({ me: text }, { ai: r.text, log: r.log, offline: r.offline });
-    b.disabled = false; b.innerHTML = `${icon("sparkle", 16)} Ask AI`; note.value = "";
-    toast(r.text, 5000); if (S.speakReplies) speak(r.text, containsTamil(r.text));
-    if (r.action && !(r.action.type === "open" && r.action.date === date)) return handleAction(r.action);
-    drawEntries();
-  };
-  const addFiles = async (files, type) => {
-    for (const f of files) {
-      await db.addEntry({ date, type, blob: f, mime: f.type, fileName: f.name, size: f.size, content: "" });
-    }
-    if (files.length) { toast(`${files.length} ${type}${files.length > 1 ? "s" : ""} saved`); drawEntries(); }
-  };
-  const pickInput = (id, type) => { const inp = $(id); inp.onchange = () => { addFiles([...inp.files], type); inp.value = ""; }; return () => inp.click(); };
-  $("#aCam").onclick = pickInput("#fCam", "photo");
-  $("#aGal").onclick = pickInput("#fGal", "photo");
-  $("#aVid").onclick = pickInput("#fVid", "video");
-  $("#aDoc").onclick = pickInput("#fDoc", "document");
-  $("#aVoice").onclick = () => recordSheet(date, drawEntries);
-  $("#aLoc").onclick = () => locationSheet(date, drawEntries);
-
-  const list = $("#entries");
-  list.onclick = async (e) => {
-    const del = e.target.closest("[data-del]"), ed = e.target.closest("[data-edit]"), tr = e.target.closest("[data-tr]");
-    if (del && confirm("Delete this entry?")) { await db.deleteEntry(del.dataset.del); toast("Deleted"); drawEntries(); }
-    if (ed) editSheet(+ed.dataset.edit, drawEntries);
-    if (tr) transcribeEntry(+tr.dataset.tr, drawEntries);
-  };
-  async function drawEntries() {
-    if (route().arg !== date) return;
-    urls.forEach(URL.revokeObjectURL); urls = [];
-    const items = await db.byDate(date);
-    if (!list.isConnected) return;
-    $("#count").textContent = items.length ? `${items.length}` : "";
-    list.innerHTML = items.length ? items.map(entryHtml).join("") : `<div class="card empty">${icon("book", 34)}<div>This page is empty.<br>Write, speak, or attach something above.</div></div>`;
+// Entry interactions: tap = edit, long-press / right-click = delete; inline media controls.
+const players = new Map();
+function bindEntries(root, getEntry) {
+  let pressT = null, longFired = false, startXY = null;
+  root.addEventListener("pointerdown", (ev) => {
+    const card = ev.target.closest(".entry"); if (!card || ev.target.closest(".audio-player, a")) return;
+    longFired = false; startXY = [ev.clientX, ev.clientY];
+    pressT = setTimeout(async () => { longFired = true; navigator.vibrate?.(20); deleteDialog(await getEntry(+card.dataset.id)); }, 500);
+  });
+  const cancel = (ev) => { if (pressT && (!startXY || ev.type !== "pointermove" || Math.hypot(ev.clientX - startXY[0], ev.clientY - startXY[1]) > 10)) { clearTimeout(pressT); pressT = null; } };
+  ["pointerup", "pointercancel", "pointerleave", "pointermove"].forEach((t) => root.addEventListener(t, cancel));
+  root.addEventListener("contextmenu", async (ev) => { const card = ev.target.closest(".entry"); if (!card) return; ev.preventDefault(); if (!longFired) deleteDialog(await getEntry(+card.dataset.id)); });
+  root.addEventListener("click", async (ev) => {
+    if (longFired) { longFired = false; ev.preventDefault(); return; }
+    const card = ev.target.closest(".entry"); if (!card) return;
+    if (ev.target.closest("a")) return;
+    const e = await getEntry(+card.dataset.id); if (!e) return;
+    const ap = ev.target.closest(".audio-player");
+    if (ap) { if (ev.target.closest(".play")) togglePlay(ap, e); return; }
+    if (ev.target.closest("[data-photo]")) return void viewer(`<img src="${blobUrl(e)}" alt="">`);
+    if (ev.target.closest("[data-video]")) return void viewer(`<video src="${blobUrl(e)}" controls autoplay playsinline></video>`);
+    if (ev.target.closest("[data-doc]")) return openDoc(e);
+    editDialog(e);
+  });
+  root.addEventListener("input", (ev) => {
+    const sl = ev.target.closest(".slider"); if (!sl) return;
+    const ap = sl.closest(".audio-player"); const p = players.get(ap.dataset.audio);
+    sl.style.setProperty("--p", `${sl.value / 10}%`);
+    if (p && isFinite(p.duration)) p.currentTime = (sl.value / 1000) * p.duration;
+  });
+}
+function togglePlay(ap, e) {
+  let a = players.get(String(e.id));
+  if (!a) {
+    a = new Audio(blobUrl(e)); players.set(String(e.id), a);
+    const tick = () => {
+      const el = document.querySelector(`.audio-player[data-audio="${e.id}"]`); if (!el) return;
+      const dur = isFinite(a.duration) && a.duration > 0 ? a.duration * 1000 : e.durationMs || 0;
+      const sl = $(".slider", el); const v = dur ? Math.round((a.currentTime * 1000 / dur) * 1000) : 0;
+      sl.value = v; sl.style.setProperty("--p", `${v / 10}%`);
+      $(".time", el).textContent = `${mmss(a.currentTime * 1000)} / ${mmss(dur)}`;
+      $(".play", el).innerHTML = ms(a.paused ? "play_arrow" : "pause");
+    };
+    a.addEventListener("timeupdate", tick); a.addEventListener("play", tick); a.addEventListener("pause", tick);
+    a.addEventListener("ended", () => { a.currentTime = 0; tick(); });
   }
-  await drawEntries();
-  if (!m.isConnected) return;
-
-  // pending action from the assistant
-  const p = S.pending; S.pending = null;
-  if (p && p.date === date) {
-    if (p.action === "voice") recordSheet(date, drawEntries);
-    else {
-      const what = p.action === "video" ? ["video", "Tap to record or pick a video", "#aVid"] : p.action === "document" ? ["file", "Tap to choose a document", "#aDoc"] : ["image", "Tap to pick a photo", "#aGal"];
-      $("#banner").innerHTML = `<div class="banner" style="margin-top:12px">${icon(what[0])}<div class="grow" style="font-weight:600">${what[1]}</div><button class="btn primary sm" id="bannerGo">Open</button></div>`;
-      $("#bannerGo").onclick = () => { $("#banner").innerHTML = ""; $(what[2]).click(); };
-    }
-  }
+  if (a.paused) { players.forEach((o) => o !== a && o.pause()); a.play().catch(() => toast("Couldn't play this recording")); } else a.pause();
+}
+const stopPlayers = () => { players.forEach((a) => a.pause()); players.clear(); };
+function openDoc(e) {
+  if (!e.blob) return toast("No app can open this file");
+  const u = blobUrl(e); const viewable = /pdf|^text\/|^image\/|^video\/|^audio\//.test(e.mimeType || "");
+  if (viewable) { const w = window.open(u, "_blank", "noopener"); if (w) return; }
+  const a = document.createElement("a"); a.href = u; a.download = e.fileName || "document"; document.body.appendChild(a); a.click(); a.remove();
 }
 
-async function transcribeEntry(id, done) {
-  const e = await db.getEntry(id); if (!e?.blob) return;
-  await db.updateEntry(id, { transcribing: true }); done?.();
-  try { const text = await transcribeBlob(e.blob, S.lang); await db.updateEntry(id, { transcript: text || "(no speech detected)", transcribing: false }); }
-  catch (err) { await db.updateEntry(id, { transcribing: false }); toast(err.message); }
-  done?.();
+// ---------- dialogs from DayScreen.kt ----------
+function editDialog(e) {
+  const title = e.type === "PHOTO" ? "Photo caption" : e.type === "LOCATION" ? "Place label" : "Edit note";
+  const dlg = alertDialog({ title, body: `<div class="otf"><textarea id="edT" placeholder=" " rows="3" style="min-height:96px">${esc(e.content)}</textarea></div>
+    <div class="row" style="padding-top:8px">${langToggle()}<span class="grow"></span><button class="btn btn-text" id="edTidy">✨ AI tidy</button><button class="mic-btn" id="edMic" aria-label="Speak">${ms("mic", 22)}</button></div>`,
+    buttons: [{ label: "Delete", cls: "danger", onClick: (c) => { c(); deleteDialog(e); } }, { label: "Cancel", onClick: (c) => c() },
+      { label: "Save", onClick: async (c) => { await db.updateEntry(e.id, { content: $("#edT", dlg.el).value }); c(); changed(); } }] });
+  mountLang(dlg.el);
+  const ta = $("#edT", dlg.el);
+  $("#edMic", dlg.el).onclick = (ev) => listen(ev.currentTarget, (heard) => { ta.value = ta.value.trim() ? `${ta.value} ${heard}` : heard; });
+  $("#edTidy", dlg.el).onclick = async () => {
+    if (!ai.hasKey) return toast("Add a Groq API key in Settings to use AI clean-up");
+    try { const t = await aiCleanup(ta.value); if (t) ta.value = t; } catch (err) { toast(err.message || "AI clean-up failed"); }
+  };
+}
+function deleteDialog(e) {
+  if (!e) return;
+  alertDialog({ title: "Tear out this entry?", body: esc((e.content || "").slice(0, 120) || e.type.toLowerCase()),
+    buttons: [{ label: "Keep", onClick: (c) => c() }, { label: "Delete", cls: "danger", onClick: async (c) => { c(); await db.deleteEntry(e.id); changed(); } }] });
 }
 
-function sheet(html) {
-  const o = document.createElement("div"); o.className = "overlay"; o.innerHTML = `<div class="sheet" role="dialog">${html}</div>`;
-  document.body.appendChild(o);
-  const close = () => o.remove();
-  o.addEventListener("click", (e) => e.target === o && o.dataset.lock !== "1" && close());
-  onCleanup(close);
-  return { el: o, close };
+// ---------- attach flows (ui/screens/Attachments.kt) ----------
+function mediaMeta(blob, kind) {
+  return new Promise((res) => {
+    const el = document.createElement(kind === "VIDEO" ? "video" : "audio");
+    const u = URL.createObjectURL(blob); let done = false;
+    const finish = (out) => { if (done) return; done = true; URL.revokeObjectURL(u); res(out); };
+    setTimeout(() => finish({}), 8000);
+    el.preload = "metadata"; el.muted = true; el.playsInline = true; el.src = u;
+    el.onerror = () => finish({});
+    el.onloadedmetadata = () => {
+      const durationMs = isFinite(el.duration) ? Math.round(el.duration * 1000) : null;
+      if (kind !== "VIDEO") return finish({ durationMs });
+      el.onseeked = () => {
+        try {
+          const c = document.createElement("canvas"); const w = 480; c.width = w; c.height = Math.round(w * (el.videoHeight || 270) / (el.videoWidth || 480));
+          c.getContext("2d").drawImage(el, 0, 0, c.width, c.height);
+          c.toBlob((thumb) => finish({ durationMs, thumb }), "image/jpeg", 0.8);
+        } catch { finish({ durationMs }); }
+      };
+      el.currentTime = Math.min(0.5, (el.duration || 1) / 2);
+    };
+  });
 }
-
-async function recordSheet(date, done) {
+async function importAttachment(date, file, kind, toastMsg) {
+  try {
+    let type = kind;
+    if (kind === "DOCUMENT" && file.type.startsWith("image/")) type = "PHOTO";
+    else if (kind === "DOCUMENT" && file.type.startsWith("video/")) type = "VIDEO";
+    else if (kind === "DOCUMENT" && file.type.startsWith("audio/")) type = "AUDIO";
+    const meta = type === "VIDEO" || type === "AUDIO" ? await mediaMeta(file, type) : {};
+    await db.addEntry({ date, type, content: "", blob: file, mimeType: file.type || "application/octet-stream", fileName: file.name || `${type.toLowerCase()}-${Date.now()}`,
+      fileSize: file.size, durationMs: meta.durationMs ?? null, thumb: meta.thumb || null });
+    toast(toastMsg || `Attached ${file.name}`); changed();
+  } catch (e) { toast(`Could not attach: ${e.message}`); }
+}
+function filePicker(accept, capture, onFile) {
+  const inp = document.createElement("input"); inp.type = "file"; inp.accept = accept; if (capture) inp.setAttribute("capture", capture);
+  inp.style.display = "none"; document.body.appendChild(inp);
+  inp.onchange = () => { const f = inp.files?.[0]; inp.remove(); if (f) onFile(f); };
+  inp.click();
+}
+const attach = {
+  recordAudio: (d) => recorderDialog(d),
+  recordVideo: (d) => filePicker("video/*", "environment", (f) => f.size ? importAttachment(d, f, "VIDEO", "Video saved") : toast("No video recorded")),
+  pickVideo: (d) => filePicker("video/*", null, (f) => importAttachment(d, f, "VIDEO")),
+  pickPhoto: (d) => filePicker("image/*", null, (f) => importAttachment(d, f, "PHOTO")),
+  pickDocument: (d) => filePicker("*/*", null, (f) => importAttachment(d, f, "DOCUMENT")),
+  saveLocation: (d) => vmSaveLocation(d, null),
+  /** Assistant PageAction. Pickers need a fresh tap in a browser, so those show a one-tap prompt first. */
+  run(action, d) {
+    const gesture = { video: ["Record video", "Tap to open the camera and record.", "recordVideo"], document: ["Attach a document", "Tap to choose a file.", "pickDocument"],
+      photo_gallery: ["Add photos", "Tap to choose a photo.", "pickPhoto"] }[action];
+    if (action === "voice") return this.recordAudio(d);
+    if (action === "location") return this.saveLocation(d);
+    if (gesture) alertDialog({ title: gesture[0], body: gesture[1], buttons: [{ label: "Cancel", onClick: (c) => c() }, { label: "Open", onClick: (c) => { c(); this[gesture[2]](d); } }] });
+  },
+};
+async function recorderDialog(date) {
   const rec = new AudioRecorder();
-  try { await rec.start(); } catch { return toast("Microphone permission is needed to record."); }
-  const s = sheet(`<h3>${icon("wave")} Recording voice message</h3><div class="muted small">For ${fmtShort(date)} · transcript language: ${S.lang === "ta" ? "தமிழ்" : "English"}</div>
-    <div class="rec-timer" id="tm">0:00</div><div class="row"><button class="btn block" id="cx">Cancel</button><button class="btn primary block" id="st">${icon("stop", 18)} Stop & save</button></div>`);
-  s.el.dataset.lock = "1";
-  const timer = setInterval(() => { const t = $("#tm", s.el); if (t) t.textContent = fmtDur(rec.elapsed); }, 300);
-  $("#cx", s.el).onclick = () => { clearInterval(timer); rec.cancel(); s.close(); };
-  $("#st", s.el).onclick = async () => {
-    clearInterval(timer);
-    const out = await rec.stop(); s.close();
-    if (!out || out.blob.size < 800) return toast("Recording was empty");
-    const id = await db.addEntry({ date, type: "audio", blob: out.blob, mime: out.mime, durationMs: out.durationMs, size: out.blob.size, content: "" });
-    toast("Voice message saved"); done?.();
-    transcribeEntry(id, done);
+  let error = null;
+  try { await rec.start(); } catch (e) { error = e.name === "NotAllowedError" ? null : `Could not start recording: ${e.message}`; if (!error) return toast("Microphone permission is needed to record voice messages"); }
+  const ta = S.sttLang === "ta-IN";
+  const dlg = alertDialog({ dismissable: false, title: ta ? "குரல் பதிவு" : "Voice message",
+    body: error ? `<div class="danger">${esc(error)}</div>` : `<div class="col" style="align-items:center"><div style="height:96px;display:flex;align-items:center"><div class="rec-dot" id="recDot" style="width:64px;height:64px">${ms("mic")}</div></div>
+      <div id="recT" class="ink" style="font-size:28px;line-height:36px;margin-top:10px">0:00</div>
+      <div class="bodySmall ink" style="text-align:center">Recording… saved to ${date}${ai.hasKey ? " and transcribed with Groq Whisper" : ""}</div></div>`,
+    buttons: [{ label: "Cancel", onClick: (c) => { clearInterval(t); rec.cancel(); c(); } },
+      { label: `${ms("stop", 18)} Stop & save`, onClick: async (c) => { clearInterval(t); c(); const out = await rec.stop();
+        if (!out || out.durationMs < 600 || out.blob.size < 500) return toast("Recording too short");
+        saveAudio(date, out, rec.peak); } }] });
+  const t = setInterval(() => {
+    const tm = $("#recT", dlg.el), dot = $("#recDot", dlg.el); if (!tm) return clearInterval(t);
+    tm.textContent = mmss(rec.elapsed);
+    const sc = 1 + (Math.min(rec.level || 0, 20000) / 20000) * 0.5; dot.style.width = dot.style.height = `${64 * sc}px`;
+  }, 150);
+}
+async function saveAudio(date, out, peak) {
+  const meta = await mediaMeta(out.blob, "AUDIO");
+  const dur = meta.durationMs || out.durationMs;
+  const ext = out.mime.includes("mp4") ? "m4a" : out.mime.includes("ogg") ? "ogg" : "webm";
+  const id = await db.addEntry({ date, type: "AUDIO", content: "", blob: out.blob, mimeType: out.mime, fileName: `VOICE_${date}_${Date.now()}.${ext}`, fileSize: out.blob.size, durationMs: dur });
+  toast(`Voice message saved (${mmss(dur)})`); changed();
+  // Whisper invents text ("Thank you.") for silent clips, so only transcribe if something was heard.
+  if (peak >= SILENCE_PEAK) transcribe(id, out.blob); else if (ai.hasKey) toast("Recording was silent, so it wasn't transcribed");
+}
+async function transcribe(id, blob) {
+  if (!ai.hasKey) return;
+  try {
+    const text = await transcribeBlob(blob, lang2());
+    if (text.trim()) { const e = await db.getEntry(id); await db.updateEntry(id, { transcript: text, content: e?.content || text }); toast(`Transcribed: ${text.slice(0, 60)}`); changed(); }
+  } catch (e) { toast(`Transcription failed (audio is saved): ${e.message}`); }
+}
+function attachMenu(date, openCamera, focusText) {
+  const items = [["Voice", "mic", () => attach.recordAudio(date)], ["Record video", "videocam", () => attach.recordVideo(date)], ["Video library", "video_library", () => attach.pickVideo(date)],
+    ["Camera", "photo_camera", openCamera], ["Photos", "photo_library", () => attach.pickPhoto(date)], ["Document", "attach_file", () => attach.pickDocument(date)],
+    ["Location", "my_location", () => attach.saveLocation(date)], ["Text", "notes", focusText]];
+  const sh = bottomSheet(`<div class="titleMedium ink">Add to this page</div><div class="attach-grid">${items.map(([l, ic], i) =>
+    `<button class="attach-item" data-i="${i}">${iconTile(ic, 56)}<span class="labelMedium">${l}</span></button>`).join("")}</div>`);
+  $(".attach-grid", sh.el).onclick = (e) => { const b = e.target.closest("[data-i]"); if (b) { sh.close(); items[+b.dataset.i][2](); } };
+}
+
+// ---------- DayScreen.kt (HorizontalPager of every date) ----------
+async function renderDay(startIso, initialAction) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(startIso)) startIso = todayIso();
+  let current = startIso;
+  const app = $("#app");
+  const comp = composer({ id: "dayComp", placeholder: "Write or speak… / எழுதுங்கள்…",
+    leading: `<button class="plus-btn" id="plus" aria-label="Add to this page">${ms("add")}</button>`,
+    onSend: async (t, voice) => { await db.addEntry({ date: current, type: voice ? "VOICE" : "TEXT", content: t.trim() }); changed(); } });
+  app.innerHTML = `<div class="screen">
+    <div class="day-top"><button class="icon-btn" id="dBack" aria-label="Back">${ms("arrow_back")}</button>
+      <div class="grow"><div class="titleMedium ink" id="dTitle"></div><div class="labelMedium pencil" id="dSub"></div></div>
+      <button class="icon-btn maroon" id="dToday" aria-label="Go to today">${ms("today")}</button>
+      <button class="icon-btn maroon" id="dPick" aria-label="Pick date">${ms("calendar_month")}</button></div>
+    <div class="pager" id="pager"></div>
+    <div class="day-bottom"><div class="chips">
+      <button class="quick-chip" id="qVoice">${ms("mic", 16)}<span class="labelMedium">Voice message</span></button>
+      <button class="quick-chip" id="qPhoto">${ms("photo_camera", 16)}<span class="labelMedium">Photo</span></button>
+      <button class="quick-chip" id="qLoc">${ms("my_location", 16)}<span class="labelMedium">Location</span></button>
+      <button class="quick-chip" id="qAsk">${ms("auto_awesome", 16)}<span class="labelMedium">Ask AI</span></button></div>
+      ${comp.html}</div></div>`;
+  const c = comp.mount(app);
+  const pager = $("#pager");
+  const head = () => { const d = fromIso(current); $("#dTitle").textContent = D.rel(d) || String(d.getFullYear()); $("#dSub").textContent = D.short(d); };
+  const pageHtml = async (k) => {
+    const d = fromIso(k), entries = await db.byDate(k);
+    const start = new Date(d.getFullYear(), 0, 1), doy = Math.round((d - start) / 864e5) + 1;
+    const yearLen = new Date(d.getFullYear(), 1, 29).getMonth() === 1 ? 366 : 365;
+    return `<div class="page-head"><div class="date-block"><b>${d.getDate()}</b><span>${MON[d.getMonth()].slice(0, 3).toUpperCase()}</span></div>
+      <div><div class="titleMedium ink">${WD[d.getDay()]} · ${D.weekdayTamil(d)}</div><div class="bodyMedium pencil">${D.monthName(d)} ${d.getFullYear()}</div>
+      <div class="labelSmall pencil">Day ${doy} · ${yearLen - doy} days left${entries.length ? ` · ${entries.length} entr${entries.length === 1 ? "y" : "ies"}` : ""}</div></div></div>
+      ${entries.length ? "" : emptyHint("A blank page. Write, speak, snap a photo, attach a file or save your location.")}
+      ${entries.map(entryCard).join("")}<div style="height:24px"></div>`;
   };
-}
-
-function locationSheet(date, done) {
-  const s = sheet(`<h3>${icon("pin")} Save current location</h3>
-    <label class="field" for="lb">Place name (optional)</label><input id="lb" type="text" placeholder="e.g. hotel, client office">
-    <label class="field" for="ln">Note (optional)</label><input id="ln" type="text" placeholder="e.g. parked near gate 2">
-    <button class="btn primary block" id="go" style="margin-top:16px">${icon("pin", 18)} Save location</button>`);
-  $("#go", s.el).onclick = async () => {
-    const b = $("#go", s.el); b.disabled = true; b.innerHTML = '<span class="spin"></span> Getting GPS…';
-    const r = await saveLocation(date, $("#lb", s.el).value.trim() || null, $("#ln", s.el).value.trim() || null);
-    s.close(); toast(r.ok ? `Location saved: ${r.address}` : r.error, 4000); done?.();
+  let page = null;
+  const show = async (k, dir = 0) => {
+    current = k; head();
+    if (route().name === "day") history.replaceState(null, "", `#/day/${k}`);
+    const html = await pageHtml(k);
+    if (!pager.isConnected || current !== k) return;
+    const el = document.createElement("div"); el.className = "page"; el.innerHTML = html; el.style.touchAction = "pan-y";
+    if (dir && page) {
+      const old = page; old.style.transition = "transform .28s cubic-bezier(.2,0,0,1)"; old.style.transform = `translateX(${dir > 0 ? -100 : 100}%)`;
+      el.style.transform = `translateX(${dir > 0 ? 100 : -100}%)`; pager.appendChild(el);
+      requestAnimationFrame(() => { el.style.transition = "transform .28s cubic-bezier(.2,0,0,1)"; el.style.transform = "translateX(0)"; });
+      setTimeout(() => old.remove(), 300);
+    } else { page?.remove(); pager.appendChild(el); }
+    page = el;
   };
+  const refresh = async () => { if (!page) return; const top = page.scrollTop; page.innerHTML = await pageHtml(current); page.scrollTop = top; };
+  bindEntries(pager, (id) => db.getEntry(id));
+  // swipe between dates
+  let sx = 0, sy = 0, dx = 0, drag = false, locked = null;
+  pager.addEventListener("pointerdown", (e) => { if (e.pointerType === "mouse" && e.button !== 0) return; sx = e.clientX; sy = e.clientY; dx = 0; drag = true; locked = null; });
+  pager.addEventListener("pointermove", (e) => {
+    if (!drag || !page) return;
+    const mx = e.clientX - sx, my = e.clientY - sy;
+    if (locked == null && Math.hypot(mx, my) > 8) locked = Math.abs(mx) > Math.abs(my) * 1.2 ? "x" : "y";
+    if (locked !== "x") return;
+    dx = mx; page.style.transition = "none"; page.style.transform = `translateX(${dx}px)`;
+  });
+  const end = () => {
+    if (!drag) return; drag = false;
+    if (locked !== "x" || !page) return;
+    const swallow = (ev) => { ev.stopPropagation(); ev.preventDefault(); };
+    pager.addEventListener("click", swallow, { capture: true, once: true }); setTimeout(() => pager.removeEventListener("click", swallow, { capture: true }), 400);
+    const w = pager.clientWidth;
+    if (Math.abs(dx) > Math.min(90, w * 0.22)) show(iso(addDays(fromIso(current), dx < 0 ? 1 : -1)), dx < 0 ? 1 : -1);
+    else { page.style.transition = "transform .2s"; page.style.transform = "translateX(0)"; }
+  };
+  pager.addEventListener("pointerup", end); pager.addEventListener("pointercancel", end);
+  const onKey = (e) => { if (!pager.isConnected) return document.removeEventListener("keydown", onKey);
+    if (e.target.closest("textarea, input")) return;
+    if (e.key === "ArrowRight") show(iso(addDays(fromIso(current), 1)), 1); if (e.key === "ArrowLeft") show(iso(addDays(fromIso(current), -1)), -1); };
+  document.addEventListener("keydown", onKey);
+
+  $("#dBack").onclick = back;
+  $("#dToday").onclick = () => { const t = todayIso(); if (t !== current) show(t, t > current ? 1 : -1); };
+  $("#dPick").onclick = () => datePicker(current, "Open page", (k) => show(k));
+  $("#plus").onclick = () => attachMenu(current, () => go(`camera/${current}`), () => c.focus());
+  $("#qVoice").onclick = () => attach.recordAudio(current);
+  $("#qPhoto").onclick = () => go(`camera/${current}`);
+  $("#qLoc").onclick = () => attach.saveLocation(current);
+  $("#qAsk").onclick = () => go(`voice/${current}`);
+  onChanged = refresh;
+  await show(current);
+  if (initialAction) attach.run(initialAction, startIso);
 }
 
-async function editSheet(id, done) {
-  const e = await db.getEntry(id); if (!e) return;
-  const field = e.type === "audio" ? "transcript" : "content";
-  const s = sheet(`<h3>${icon("edit")} Edit ${e.type === "audio" ? "transcript" : e.type === "text" ? "note" : "caption"}</h3>
-    <textarea id="ed" class="${containsTamil(e[field]) ? "ta" : ""}">${esc(e[field] || "")}</textarea>
-    <div class="row" style="margin-top:10px">${langSeg("edSeg")}<button class="mic" id="edMic">${icon("mic")}</button><span class="grow"></span><button class="btn primary" id="edSave">Save</button></div>`);
-  bindLangSeg(s.el, "edSeg");
-  bindMic($("#edMic", s.el), $("#ed", s.el));
-  $("#edSave", s.el).onclick = async () => { await db.updateEntry(id, { [field]: $("#ed", s.el).value.trim() }); s.close(); toast("Updated"); done?.(); };
-}
-
-// ---------- CAMERA ----------
-async function renderCamera() {
-  const date = S.cam.date || todayIso();
-  const m = shell("Camera", "", "camera");
-  m.innerHTML = `
-    <div class="card"><div class="row"><div class="grow"><div class="muted small">Saving to</div><strong>${fmtLong(date)}</strong></div>
-      <label class="btn sm soft" style="position:relative">${icon("calendar", 16)} Change<input type="date" id="cd" value="${date}" style="position:absolute;inset:0;opacity:0"></label></div></div>
-    <div class="viewfinder" style="margin-top:12px"><video id="vf" autoplay playsinline muted></video><img id="shot" class="hidden" alt="Captured photo"><div class="vf-msg" id="vfmsg">Starting camera…</div></div>
-    <div class="shutter-row"><button class="icon-btn" id="gal" aria-label="Pick from gallery">${icon("image", 26)}</button>
-      <button class="shutter" id="snap" aria-label="Take photo"></button><button class="icon-btn" id="flip" aria-label="Switch camera">${icon("flip", 26)}</button></div>
-    <div class="row hidden" id="afterShot" style="margin-bottom:10px"><button class="btn block" id="retake">Retake</button></div>
-    <div class="card composer"><label class="field" style="margin-top:0">Caption — type or speak</label>
-      <textarea id="cap" placeholder="What's in this photo? இந்த படம் பற்றி…" style="min-height:64px">${esc(S.cam.caption || "")}</textarea><div class="interim" id="cint"></div>
-      <div class="tools">${langSeg()}<button class="mic" id="cmic">${icon("mic")}</button><span class="grow"></span><button class="btn primary" id="csave" disabled>Save photo</button></div></div>
-    <input type="file" id="cfile" accept="image/*" class="hidden"><input type="file" id="ccap" accept="image/*" capture="environment" class="hidden">`;
-  bindLangSeg(m);
-  bindMic($("#cmic"), $("#cap"), $("#cint"));
-  $("#cd").onchange = (e) => { S.cam.date = e.target.value || null; S.cam.caption = $("#cap").value; renderCamera(); };
-  let stream = null, facing = S.cam.facing || "environment", blob = null;
-  const vf = $("#vf"), shot = $("#shot"), msg = $("#vfmsg");
-  const stop = () => stream?.getTracks().forEach((t) => t.stop());
-  onCleanup(stop);
+// ---------- CameraScreen.kt ----------
+async function renderCamera(initialDate, initialCaption) {
+  const app = $("#app");
+  const st = { date: initialDate || todayIso(), pendingCaption: initialCaption || null, lastPhotoId: null, lastPhotoUrl: null, shooting: false, facing: "environment", stream: null };
+  const comp = composer({ id: "camComp", placeholder: "Caption… / விளக்கம்…", showCleanup: true, onSend: async (t) => {
+    if (st.lastPhotoId != null) { await db.updateEntry(st.lastPhotoId, { content: t }); toast(`Caption saved on ${st.date}`); }
+    else { st.pendingCaption = t; toast("Caption will be attached to the next photo"); drawCaptionLabel(); }
+  } });
+  app.innerHTML = `<div class="screen cam">
+    <div class="cam-top"><span class="bodyLarge" style="color:#fff">Saving to </span>
+      <button class="assist-chip" id="camDate">${ms("calendar_month", 18)}<span class="labelLarge" id="camDateL"></span></button>
+      <span class="grow"></span><button class="btn btn-text" id="camOpen" style="color:#A5B4FC">Open page</button></div>
+    <div class="viewfinder"><video id="vf" autoplay playsinline muted></video><div class="cam-msg hidden" id="camMsg"></div>
+      <div class="shutter-row"><div style="width:56px;height:56px" id="thumbBox"></div>
+        <button class="shutter" id="shutter" aria-label="Take photo"></button>
+        <button class="icon-btn" id="flip" style="width:56px;height:56px;color:#fff" aria-label="Switch camera">${ms("cameraswitch")}</button></div></div>
+    <div class="cam-card"><div class="labelMedium pencil" id="capLabel" style="padding:12px 16px 0"></div><div class="bodySmall ink" id="nextCap" style="padding:0 12px"></div>${comp.html}</div>
+    ${bottomBar("camera")}</div>`;
+  comp.mount(app);
+  const vf = $("#vf"), msg = $("#camMsg");
+  const drawDate = () => { const d = fromIso(st.date); $("#camDateL").textContent = (D.rel(d) ? `${D.rel(d)} · ` : "") + D.short(d); };
+  const drawCaptionLabel = () => {
+    $("#capLabel").textContent = st.lastPhotoId != null ? "Caption for the last photo (speak in தமிழ் or English):" : "Say/type a caption first, or after you take the photo:";
+    $("#nextCap").textContent = st.lastPhotoId == null && st.pendingCaption ? `Next photo caption: ${st.pendingCaption}` : "";
+  };
+  const drawThumb = () => { $("#thumbBox").innerHTML = st.lastPhotoUrl ? `<img class="thumb" src="${st.lastPhotoUrl}" alt="Last photo" data-go="day/${st.date}">` : ""; };
+  drawDate(); drawCaptionLabel();
+  const stop = () => st.stream?.getTracks().forEach((t) => t.stop());
   const start = async () => {
     stop();
     try {
-      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: facing }, width: { ideal: 1920 }, height: { ideal: 1440 } }, audio: false });
-      vf.srcObject = stream; msg.classList.add("hidden");
-    } catch (e) { msg.innerHTML = `Camera not available here.<br><button class="btn primary sm" id="nativeCam" style="margin-top:10px">${icon("camera", 16)} Open phone camera</button>`; msg.classList.remove("hidden"); $("#nativeCam").onclick = () => $("#ccap").click(); }
+      st.stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: st.facing }, width: { ideal: 1920 }, height: { ideal: 1440 } }, audio: false });
+      if (!vf.isConnected) return stop();
+      vf.srcObject = st.stream; msg.classList.add("hidden"); $("#shutter").disabled = false;
+    } catch {
+      st.stream = null; $("#shutter").disabled = true;
+      msg.innerHTML = `<div class="bodyLarge">Camera permission is needed to take diary photos.</div><button class="btn btn-filled" id="allowCam">Allow camera</button>`;
+      msg.classList.remove("hidden"); $("#allowCam").onclick = start;
+    }
   };
-  const setShot = (b) => { blob = b; shot.src = objUrl(b); shot.classList.remove("hidden"); vf.classList.add("hidden"); msg.classList.add("hidden"); $("#afterShot").classList.remove("hidden"); $("#csave").disabled = false; stop(); };
-  $("#snap").onclick = () => {
-    if (!stream) return $("#ccap").click();
-    const c = document.createElement("canvas"); c.width = vf.videoWidth; c.height = vf.videoHeight;
-    c.getContext("2d").drawImage(vf, 0, 0); c.toBlob((b) => b && setShot(b), "image/jpeg", 0.9);
+  const savePhoto = async (blob) => {
+    const id = await db.addEntry({ date: st.date, type: "PHOTO", content: st.pendingCaption || "", blob, mimeType: blob.type || "image/jpeg", fileName: `IMG_${st.date}_${Date.now()}.jpg`, fileSize: blob.size });
+    if (st.lastPhotoUrl) URL.revokeObjectURL(st.lastPhotoUrl);
+    st.lastPhotoId = id; st.lastPhotoUrl = URL.createObjectURL(blob);
+    toast(st.pendingCaption ? "Photo saved with caption" : "Photo saved — speak or type a caption below");
+    st.pendingCaption = null; drawThumb(); drawCaptionLabel();
   };
-  $("#flip").onclick = () => { facing = facing === "environment" ? "user" : "environment"; S.cam.facing = facing; if (!blob) start(); };
-  $("#retake").onclick = () => { blob = null; shot.classList.add("hidden"); vf.classList.remove("hidden"); $("#afterShot").classList.add("hidden"); $("#csave").disabled = true; start(); };
-  const fromFile = (inp) => { inp.onchange = () => { const f = inp.files[0]; if (f) setShot(f); inp.value = ""; }; };
-  fromFile($("#cfile")); fromFile($("#ccap"));
-  $("#gal").onclick = () => $("#cfile").click();
-  $("#csave").onclick = async () => {
-    if (!blob) return;
-    await db.addEntry({ date, type: "photo", blob, mime: blob.type || "image/jpeg", size: blob.size, fileName: blob.name || `photo-${Date.now()}.jpg`, content: $("#cap").value.trim() });
-    S.cam = { date: null, caption: "", facing }; toast("Photo saved"); go(`day/${date}`);
+  $("#shutter").onclick = () => {
+    if (!st.stream || st.shooting) return;
+    st.shooting = true; $("#shutter").disabled = true;
+    const cv = document.createElement("canvas"); cv.width = vf.videoWidth; cv.height = vf.videoHeight;
+    cv.getContext("2d").drawImage(vf, 0, 0);
+    cv.toBlob(async (b) => { if (b) await savePhoto(b); else toast("Capture failed"); st.shooting = false; $("#shutter").disabled = false; }, "image/jpeg", 0.92);
   };
+  $("#flip").onclick = () => { st.facing = st.facing === "environment" ? "user" : "environment"; start(); };
+  $("#camOpen").onclick = () => go(`day/${st.date}`);
+  $("#camDate").onclick = () => datePicker(st.date, "Use this date", (k) => { st.date = k; st.lastPhotoId = null; st.lastPhotoUrl = null; drawDate(); drawThumb(); drawCaptionLabel(); });
+  cleanupFns.push(stop);
+  onChanged = null;
   start();
 }
 
-// ---------- VOICE ASSISTANT ----------
-function handleAction(a) {
-  if (!a) return;
-  if (a.type === "camera") { S.cam.date = a.date; S.cam.caption = a.caption || ""; return go("camera"); }
-  if (a.type === "page") { S.pending = { date: a.date, action: a.action }; return go(`day/${a.date}`); }
-  if (a.type === "open") return go(`day/${a.date}`);
+// ---------- VoiceScreen.kt ----------
+const EXAMPLES = ["Save in today: met the client at 11, order confirmed", "நேற்று பக்கத்தில் சேமி: மதுரையில் மழை பெய்தது", "Save my current location as hotel", "இந்த இடத்தை சேமி",
+  "What did I write last Monday?", "போன வெள்ளிக்கிழமை என்ன எழுதினேன்?", "Take a photo note for today", "Search diesel"];
+let viewingDate = null, listening = false;
+function runAction(a) {
+  if (a.type === "open") go(`day/${a.date}`);
+  else if (a.type === "camera") go(`camera/${a.date}${a.caption ? `?caption=${encodeURIComponent(a.caption)}` : ""}`);
+  else if (a.type === "page") go(`day/${a.date}?action=${a.action}`);
 }
-const toolChip = (l) => {
-  const r = l.result || {}, bad = r.ok === false;
-  const label = { add_note: `Saved to ${r.date}`, save_location: `Location saved`, attach_location: "Location saved", get_notes: `Read ${r.date} (${r.count ?? 0})`, search_notes: `Searched "${r.query}" (${r.count ?? 0})`,
-    delete_note: "Deleted entry", edit_note: "Edited entry", navigate_to_date: `Open ${r.opened}`, open_camera: "Camera", start_voice_recording: "Voice recording", record_video: "Video", attach_document: "Document", list_recent: "Recent entries" }[l.name] || l.name;
-  const date = r.date || r.opened;
-  return `<${date ? `button data-go="day/${date}"` : "span"} class="chip ${bad ? "" : "accent"}">${icon(bad ? "x" : "sparkle", 12)} ${esc(bad ? `${l.name}: ${r.error}` : label)}</${date ? "button" : "span"}>`;
-};
-async function renderVoice() {
-  const m = shell("Voice assistant", "", "voice");
-  m.innerHTML = `
-    <div class="va-hero"><div class="muted small">Speak in Tamil or English · <span class="ta">தமிழ் அல்லது ஆங்கிலத்தில் பேசுங்கள்</span></div>
-      <button class="va-orb" id="orb" aria-label="Tap to speak">${icon("mic", 52)}</button>
-      <div id="vstatus" style="font-weight:600;min-height:24px">Tap to speak</div><div class="interim" id="vint" style="min-height:22px"></div>
-      <div style="margin-top:8px">${langSeg()}</div></div>
-    <div class="bubbles" id="bubbles"></div>
-    <div id="examples"></div>
-    <div class="composer-bar"><input type="text" id="vtext" placeholder="Or type a command…" aria-label="Command"><button class="btn primary" id="vsend" aria-label="Send">${icon("send", 18)}</button></div>
-    <div class="row" style="justify-content:center;margin-top:10px"><button class="btn ghost sm" id="vclear">Clear conversation</button></div>`;
-  bindLangSeg(m);
-  const bubbles = $("#bubbles"), status = $("#vstatus"), orb = $("#orb"), input = $("#vtext");
+async function ask(text, vDate) {
+  if (!text.trim() || S.busy) return;
+  S.chat.push({ fromUser: true, text }); S.busy = true; voiceRefresh?.();
+  const reply = await assistant.ask(text, vDate);
+  S.chat.push({ fromUser: false, text: reply.text, detail: reply.toolLog.join("\n") || null });
+  S.busy = false; voiceRefresh?.(); changed();
+  if (S.speakReplies) { const err = speak(reply.text); if (err) toast(err); }
+  reply.actions.forEach(runAction);
+}
+let voiceRefresh = null;
+function renderVoice(vDate) {
+  viewingDate = vDate && /^\d{4}-\d{2}-\d{2}$/.test(vDate) ? vDate : null;
+  const app = $("#app");
+  const comp = composer({ id: "askComp", placeholder: "…or type a command", sendLabel: "Ask", showCleanup: false, showLang: false, autoSendVoice: true, onSend: (t) => ask(t, viewingDate) });
+  app.innerHTML = `<div class="screen">
+    <div class="row" style="padding:calc(16px + env(safe-area-inset-top)) 8px 8px 20px"><div class="grow"><div class="headlineMedium ink">Assistant</div>
+      <div class="row"><span class="dot7" style="background:${ai.hasKey ? "var(--success)" : "var(--pencil)"}"></span>
+      <span class="labelSmall pencil">&nbsp;&nbsp;${ai.hasKey ? `Groq · ${esc(ai.model.split("/").pop())}` : "Offline mode · add a Groq key in Settings"}</span></div></div>
+      <button class="icon-btn" id="clr" aria-label="Clear conversation" style="color:var(--pencil)">${ms("delete_sweep")}</button></div>
+    <div class="scroll" id="chat" style="padding:8px 16px"></div>
+    ${viewingDate ? `<div class="labelSmall pencil" style="padding:0 0 4px 20px">Context: page ${D.short(fromIso(viewingDate))}</div>` : ""}
+    <div class="assist-panel"><div class="mic-stage" id="stage"><button class="big-mic" id="bigMic" aria-label="Talk to the diary">${ms("mic", 36)}</button></div>
+      <div class="labelMedium" id="vStatus"></div><div style="height:8px"></div>${langToggle()}<div style="width:100%">${comp.html}</div><div style="height:2px"></div></div>
+    ${bottomBar("voice")}</div>`;
+  comp.mount(app); mountLang(app);
+  const chat = $("#chat");
+  const status = () => {
+    const active = listening || S.busy, ta = S.sttLang === "ta-IN";
+    const el = $("#vStatus"); if (!el) return;
+    el.textContent = S.busy ? (ta ? "யோசிக்கிறேன்…" : "Thinking…") : listening ? (ta ? "கேட்கிறேன்…" : "Listening…") : (ta ? "தட்டி பேசுங்கள்" : "Tap and speak");
+    el.style.color = active ? "var(--primary)" : "var(--pencil)";
+    const stage = $("#stage"); $$(".ring", stage).forEach((r) => r.remove());
+    if (active) stage.insertAdjacentHTML("afterbegin", '<span class="ring"></span><span class="ring"></span><span class="ring"></span>');
+    $("#bigMic").disabled = S.busy;
+  };
   const draw = () => {
-    bubbles.innerHTML = S.chat.map((c) => c.me != null ? `<div class="bubble me ${containsTamil(c.me) ? "ta" : ""}">${esc(c.me)}</div>`
-      : `<div class="bubble ai ${containsTamil(c.ai) ? "ta" : ""}">${c.pending ? '<span class="spin"></span>' : esc(c.ai)}${c.log?.length ? `<div class="tl">${c.log.map(toolChip).join("")}</div>` : ""}${c.offline ? '<div class="muted small">offline mode</div>' : ""}</div>`).join("");
-    $("#examples").innerHTML = S.chat.length ? "" : `<div class="section-title"><span>Try saying</span></div><div class="chips">${[
-      "Save this in yesterday: paid diesel 2000", "Save my current location as hotel", "What did I write last Monday?", "Take a photo for today",
-      "நேற்று பக்கத்தில் சேமி: மதுரையில் மழை பெய்தது", "போன வெள்ளிக்கிழமை என்ன எழுதினேன்?", "Record a voice message", "Search diesel"].map((x) => `<button class="chip ${containsTamil(x) ? "ta" : ""}" data-ex="${esc(x)}">${esc(x)}</button>`).join("")}</div>`;
-    window.scrollTo({ top: document.body.scrollHeight, behavior: "smooth" });
+    if (!chat.isConnected) return;
+    chat.innerHTML = (S.chat.length ? "" : `<div class="col" style="align-items:center;padding-top:8px">${iconTile("auto_awesome", 56)}
+        <div class="bodyMedium pencil" style="text-align:center;padding:14px 12px">Talk to your diary in தமிழ் or English. I can save notes to any date, save your location, open the camera, search and read your past pages.</div></div>
+        <div class="labelSmall pencil" style="letter-spacing:1.2px;padding:0 0 6px 4px">TRY SAYING</div>${EXAMPLES.map((x) => `<button class="example bodyMedium" data-ex="${esc(x)}">${esc(x)}</button>`).join("")}`)
+      + S.chat.map((c, i) => `<div class="bubble-row ${c.fromUser ? "me" : ""}"><div class="bubble"><div class="bodyMedium pre">${esc(c.text)}</div>
+          ${c.detail ? `<div class="detail labelSmall" data-d="${i}">${c.open ? esc(c.detail) : "▸ actions taken"}</div>` : ""}</div></div>`).join("")
+      + (S.busy ? '<div class="bubble-row"><div class="typing"><i></i><i></i><i></i></div></div>' : "");
+    chat.scrollTop = chat.scrollHeight; status();
   };
-  $("#examples").onclick = (e) => { const b = e.target.closest("[data-ex]"); if (b) send(b.dataset.ex); };
-  let busy = false;
-  async function send(text) {
-    text = (text || "").trim(); if (!text || busy) return;
-    busy = true; stopSpeaking(); input.value = ""; status.textContent = "Thinking…"; orb.classList.add("busy");
-    S.chat.push({ me: text }); const slot = { ai: "", pending: true }; S.chat.push(slot); draw();
-    const r = await assistant.ask(text, S.lastDate, S.model);
-    Object.assign(slot, { ai: r.text, log: r.log, offline: r.offline, pending: false });
-    busy = false; orb.classList.remove("busy"); status.textContent = "Tap to speak";
-    if (route().name !== "voice") return;
-    draw();
-    if (S.speakReplies) speak(r.text, containsTamil(r.text) || (S.lang === "ta" && containsTamil(text)));
-    const a = r.action, navigated = r.log?.some((l) => l.name === "navigate_to_date");
-    if (a && (a.type !== "open" || navigated)) setTimeout(() => route().name === "voice" && handleAction(a), 1400);
-  }
-  const d = new Dictation({
-    onUpdate: (fin, interim) => { $("#vint").textContent = [fin, interim].filter(Boolean).join(" "); },
-    onState: (st, text) => {
-      orb.classList.toggle("live", st === "listening");
-      orb.innerHTML = st === "listening" ? icon("stop", 48) : st === "processing" ? '<span class="spin" style="width:40px;height:40px"></span>' : icon("mic", 52);
-      status.textContent = st === "listening" ? (S.lang === "ta" ? "கேட்கிறேன்… (tap to stop)" : "Listening… (tap to stop)") : st === "processing" ? "Transcribing…" : "Tap to speak";
-      if (st === "idle") { $("#vint").textContent = ""; if (text) send(text); }
-    },
-    onError: (msg) => toast(msg),
-  });
-  onCleanup(() => d.active && d.stop());
-  orb.onclick = () => { stopSpeaking(); d.toggle(S.lang); };
-  $("#vsend").onclick = () => send(input.value);
-  input.onkeydown = (e) => e.key === "Enter" && send(input.value);
-  $("#vclear").onclick = () => { S.chat = []; assistant.reset(); draw(); };
+  chat.onclick = (e) => {
+    const ex = e.target.closest("[data-ex]"); if (ex) return ask(ex.dataset.ex, viewingDate);
+    const b = e.target.closest(".bubble"); const d = b?.querySelector("[data-d]");
+    if (d) { const c = S.chat[+d.dataset.d]; c.open = !c.open; draw(); }
+  };
+  $("#clr").onclick = () => { S.chat = []; assistant.reset(); draw(); };
+  $("#bigMic").onclick = (e) => {
+    if (S.busy) return;
+    stopSpeaking();
+    if (listening && activeDictation) { activeDictation.stop(); return; }
+    listening = true; status();
+    listen(null, (heard) => ask(heard, viewingDate), () => { listening = false; status(); });
+  };
+  voiceRefresh = draw; onChanged = null;
+  cleanupFns.push(() => { voiceRefresh = null; });
   draw();
-  if (!hasWebSpeech) status.textContent = "Tap to speak (speech handled by Groq Whisper)";
+  // Like the app, ask for location access once when the assistant opens (so "save my location" works instantly).
+  if (!S.askedLocation && navigator.geolocation) { S.askedLocation = true; sessionStorage.setItem("vd-asked-loc", "1"); navigator.geolocation.getCurrentPosition(() => {}, () => {}, { timeout: 10000 }); }
 }
 
-// ---------- SEARCH ----------
-async function renderSearch() {
-  const m = shell("Search", "", "search");
-  m.innerHTML = `
-    <div class="card"><div class="row"><input type="search" id="q" placeholder="Search words or dates: diesel, last Monday, நேற்று…" aria-label="Search" autofocus>
-      <button class="mic" id="smic" aria-label="Speak search">${icon("mic")}</button></div>
-      <div class="row" style="margin-top:10px">${langSeg()}<span class="muted small grow" id="sinfo"></span></div></div>
-    <div id="dateHit"></div><div class="section-title hidden" id="rt"><span>Matching entries</span><span id="rc"></span></div><div class="card hidden" style="padding:6px" id="res"></div>`;
-  bindLangSeg(m);
-  const q = $("#q");
-  bindMic($("#smic"), q, $("#sinfo"));
-  const hl = (text, terms) => { let h = esc(text); for (const t of terms) if (t) h = h.replace(new RegExp(esc(t).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"), (x) => `<mark>${x}</mark>`); return h; };
-  let seq = 0;
+// ---------- SearchScreen.kt ----------
+let searchQuery = "";
+function renderSearch() {
+  const app = $("#app");
+  app.innerHTML = `<div class="screen"><div class="col" style="flex:1;min-height:0;padding:env(safe-area-inset-top) 16px 0">
+    <div class="headlineMedium ink" style="padding-top:20px">Search</div>
+    <div class="bodySmall pencil">A word, or a date like 12/11/2026, last Monday, நேற்று</div>
+    <div class="input-pill" style="margin-top:14px;min-height:52px">${ms("search", 24, 'style="color:var(--pencil)"')}
+      <input id="q" type="search" placeholder="Search notes, files, dates…" style="padding:12px 10px" value="${esc(searchQuery)}" autocomplete="off" aria-label="Search">
+      <button class="icon-btn ${searchQuery ? "" : "hidden"}" id="qClr" style="width:40px;height:40px;color:var(--pencil)" aria-label="Clear">${ms("close")}</button>
+      <button class="mic-btn" id="qMic" aria-label="Speak">${ms("mic", 22)}</button></div>
+    <div class="row" style="padding:10px 0">${langToggle()}<span class="grow"></span><button class="btn btn-text" id="jump">${ms("calendar_month", 18)}<span>&nbsp;Jump to a date</span></button></div>
+    <div class="scroll" id="res" style="padding-bottom:24px"></div></div>${bottomBar("search")}</div>`;
+  mountLang(app);
+  const q = $("#q"), res = $("#res");
+  const hl = (text, query) => {
+    const ql = query.trim().toLowerCase(); if (!ql) return esc(text);
+    let out = "", i = 0; const lower = text.toLowerCase();
+    while (i < text.length) { const j = lower.indexOf(ql, i); if (j < 0) { out += esc(text.slice(i)); break; } out += esc(text.slice(i, j)) + `<mark>${esc(text.slice(j, j + ql.length))}</mark>`; i = j + ql.length; }
+    return out;
+  };
+  let timer = null, seq = 0;
   const run = async () => {
-    const my = ++seq, v = q.value.trim();
-    sessionStorage.setItem("vd-q", v);
-    const dh = $("#dateHit"), res = $("#res");
-    if (!v) { dh.innerHTML = ""; res.classList.add("hidden"); $("#rt").classList.add("hidden"); return; }
-    const d = resolveDate(v);
-    dh.innerHTML = d ? `<div class="card date-row" data-go="day/${iso(d)}" style="margin-top:12px"><div class="date-badge"><b>${d.getDate()}</b><span>${d.toLocaleDateString("en-IN", { month: "short" })}</span></div>
-      <div class="grow"><div class="muted small">Go to page</div><div style="font-weight:700">${fmtLong(iso(d))}</div></div>${icon("right")}</div>` : "";
-    const list = await db.search(v);
-    if (my !== seq) return;
-    const terms = v.toLowerCase().split(/\s+/);
-    $("#rt").classList.remove("hidden"); res.classList.remove("hidden"); $("#rc").textContent = list.length;
-    res.innerHTML = list.length ? list.slice(0, 100).map((e) => {
-      const txt = e.content || e.transcript || e.fileName || e.address || KIND[e.type]?.[1] || "";
-      return `<div class="result" data-go="day/${e.date}"><div class="row small muted"><span class="chip accent">${icon(KIND[e.type]?.[0] || "text", 12)} ${fmtShort(e.date)}</span><span>${fmtTime(e.createdAt)}</span></div>
-        <div class="${containsTamil(txt) ? "ta" : ""}" style="margin-top:4px">${hl(txt.slice(0, 220), terms)}</div>${e.transcript && e.content ? `<div class="small muted">${hl(e.transcript.slice(0, 140), terms)}</div>` : ""}</div>`;
-    }).join("") : `<div class="empty">No entries contain “${esc(v)}”.</div>`;
+    const my = ++seq, v = q.value; searchQuery = v;
+    $("#qClr").classList.toggle("hidden", !v);
+    const hit = resolveDate(v);
+    const results = v.trim() ? await db.search(v) : [];
+    if (my !== seq || !res.isConnected) return;
+    res.innerHTML = (hit ? `<div class="soft-card click" style="margin:6px 0" data-go="day/${iso(hit)}"><div class="row" style="padding:14px">${iconTile("menu_book", 36)}
+        <span class="titleSmall maroon">&nbsp;&nbsp;Open page: ${D.long(hit)}</span></div></div>` : "")
+      + (v.trim() ? `<div class="labelMedium pencil" style="padding:8px 0">${results.length} matching ${results.length === 1 ? "entry" : "entries"}</div>`
+        : emptyHint("Search across your notes, captions, voice transcripts, file names and places."))
+      + results.map((e) => `<div class="soft-card click" style="margin:5px 0" data-go="day/${e.date}"><div class="row" style="padding:14px;align-items:flex-start">${iconTile(TYPE_ICON[e.type] || "edit_note", 34)}
+          <div class="grow" style="margin-left:12px"><div class="labelMedium maroon">${D.short(fromIso(e.date))}</div>
+          <div class="bodyMedium ink clamp3">${hl([e.content || null, e.fileName, e.transcript && e.transcript !== e.content ? e.transcript : null, e.address].filter(Boolean).join(" · "), v)}</div></div></div></div>`).join("");
   };
-  q.oninput = run;
-  q.value = sessionStorage.getItem("vd-q") || ""; run();
+  q.oninput = () => { clearTimeout(timer); timer = setTimeout(run, 250); };
+  $("#qClr").onclick = () => { q.value = ""; run(); };
+  $("#qMic").onclick = (e) => listen(e.currentTarget, (heard) => { q.value = heard; run(); });
+  $("#jump").onclick = () => datePicker(todayIso(), "Open", (k) => go(`day/${k}`));
+  onChanged = run;
+  run();
 }
 
-// ---------- SETTINGS ----------
+// ---------- SettingsScreen.kt ----------
+let serverModels = [["openai/gpt-oss-120b", "GPT-OSS 120B — best on Groq (default)"], ["qwen/qwen3.8-27b", "Qwen 3.8 27B — good multilingual"], ["openai/gpt-oss-20b", "GPT-OSS 20B — fastest"]];
 async function renderSettings() {
-  const m = shell("Settings", "", "settings", { back: "home" });
-  const fpOk = await webauthnAvailable();
-  const est = await navigator.storage?.estimate?.().catch(() => null);
-  const persisted = await navigator.storage?.persisted?.().catch(() => false);
-  let status = null; try { status = await (await fetch("/api/status")).json(); } catch {}
-  if (!m.isConnected) return;
-  m.innerHTML = `
-    <div class="card"><label class="field" style="margin-top:0" for="sn">Your name</label><div class="row"><input id="sn" type="text" value="${esc(S.profile.name)}" maxlength="40"><button class="btn soft" id="snSave">Save</button></div></div>
-    <div class="section-title"><span>Appearance & voice</span></div>
-    <div class="card">
-      <div class="setting"><div class="grow"><b>Theme</b></div><div class="seg" id="thSeg">${["light", "dark", "system"].map((t) => `<button data-t="${t}" class="${S.theme === t ? "on" : ""}">${t[0].toUpperCase() + t.slice(1)}</button>`).join("")}</div></div>
-      <div class="setting"><div class="grow"><b>Mic language</b><div class="muted small">Speech-to-text: ${hasWebSpeech ? "browser speech recognition (ta-IN / en-IN)" : "Groq Whisper (this browser has no built-in speech recognition)"}</div></div>${langSeg()}</div>
-      <div class="setting"><div class="grow"><b>Speak replies</b><div class="muted small">Read the assistant's answers aloud</div></div><button class="switch ${S.speakReplies ? "on" : ""}" id="spk" aria-label="Speak replies"></button></div>
-    </div>
-    <div class="section-title"><span>AI assistant (Groq)</span></div>
-    <div class="card">
-      <div class="setting"><div class="grow"><b>Status</b><div class="muted small">${status?.ai ? "Connected via the server (your key never reaches the browser)" : "AI unavailable — offline rules only"}</div></div></div>
-      <label class="field" for="mdl">Model</label><select id="mdl">${(status?.models || ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]).map((x) => `<option ${x === S.model ? "selected" : ""}>${x}</option>`).join("")}</select>
-      <button class="btn soft block" id="test" style="margin-top:12px">${icon("sparkle", 18)} Test Groq</button><div class="small" id="testOut" style="margin-top:8px"></div>
-    </div>
-    <div class="section-title"><span>Security</span></div>
-    <div class="card">
-      <div class="setting"><div class="grow"><b>Fingerprint / device unlock</b><div class="muted small">${fpOk ? "Unlock with your phone's fingerprint or face (WebAuthn)" : "Not available in this browser"}</div></div>
-        <button class="switch ${S.profile.credId ? "on" : ""}" id="fp" ${fpOk ? "" : "disabled"} aria-label="Fingerprint unlock"></button></div>
-      <div class="setting"><div class="grow"><b>Lock now</b><div class="muted small">Auto-locks after 5 minutes in the background</div></div><button class="btn sm" id="lockBtn">${icon("lock", 16)} Lock</button></div>
-    </div>
-    <div class="section-title"><span>Storage</span></div>
-    <div class="card">
-      <div class="setting"><div class="grow"><b>On this device</b><div class="muted small">${est ? `${fmtSize(est.usage)} used` : "—"} · ${persisted ? "protected from automatic clean-up" : "browser may clear it if storage runs low"}</div></div></div>
-      ${S.installPrompt ? `<button class="btn primary block" id="install" style="margin:8px 0">${icon("download", 18)} Install app</button>` : `<div class="muted small" style="padding:4px 0 10px">To install: browser menu → “Add to Home screen”.</div>`}
-      <button class="btn danger block" id="wipe">${icon("trash", 18)} Erase all diary data</button>
-    </div>
-    <p class="muted small" style="text-align:center;margin:20px 0">Voice Diary web MVP · data stays in this browser (IndexedDB) · AI by Groq · maps © OpenStreetMap</p>`;
-  $("#snSave").onclick = async () => { const n = $("#sn").value.trim(); if (!n) return; S.profile.name = n; await db.kv.set("profile", S.profile); toast("Saved"); };
-  $("#thSeg").onclick = (e) => { const b = e.target.closest("[data-t]"); if (!b) return; S.theme = b.dataset.t; localStorage.setItem("vd-theme", S.theme); applyTheme(); renderSettings(); };
-  bindLangSeg(m);
-  $("#spk").onclick = (e) => { S.speakReplies = !S.speakReplies; localStorage.setItem("vd-speak", S.speakReplies ? "1" : "0"); e.currentTarget.classList.toggle("on", S.speakReplies); if (S.speakReplies) speak("Replies will be spoken.", false); };
-  $("#mdl").onchange = (e) => { S.model = e.target.value; localStorage.setItem("vd-model", S.model); toast(`Model: ${S.model}`); };
-  $("#test").onclick = async () => {
-    const out = $("#testOut"); out.innerHTML = '<span class="spin"></span>';
-    const t0 = performance.now();
-    try {
-      const r = await fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ model: S.model,
-        messages: [{ role: "system", content: "You are a diary assistant. Today is " + todayIso() + ". Use tools." }, { role: "user", content: "What did I write yesterday?" }] }) });
-      const j = await r.json(); if (!r.ok) throw new Error(j.error);
-      const tc = j.message.tool_calls?.[0]?.function;
-      out.innerHTML = `<span style="color:var(--ok);font-weight:600">✓ Groq OK</span> · ${Math.round(performance.now() - t0)} ms · ${tc ? `tool call: ${esc(tc.name)}(${esc(tc.arguments)})` : "replied without a tool call"}`;
-    } catch (e) { out.innerHTML = `<span style="color:var(--danger);font-weight:600">✗ ${esc(e.message)}</span>`; }
+  const app = $("#app");
+  const st = { key: ai.ownKey, showKey: false, model: ai.model, testing: false, test: null };
+  const bio = await bioAvailable();
+  const persist = () => {
+    ai.ownKey = st.key.trim(); ai.model = st.model.trim() || "openai/gpt-oss-120b";
+    if (ai.ownKey) LS.setItem("vd-groq-key", ai.ownKey); else LS.removeItem("vd-groq-key");
+    LS.setItem("vd-model", ai.model);
   };
-  $("#fp").onclick = async () => {
-    if (S.profile.credId) { delete S.profile.credId; await db.kv.set("profile", S.profile); toast("Fingerprint unlock off"); return renderSettings(); }
-    try { await webauthnRegister(); toast("Fingerprint unlock on"); } catch (e) { toast("Couldn't set up fingerprint: " + (e.message || e.name)); }
-    renderSettings();
+  const card = (title, inner) => `<div class="soft-card" style="margin:6px 0"><div style="padding:16px"><div class="titleMedium ink" style="padding-bottom:10px">${title}</div>${inner}</div></div>`;
+  const draw = () => {
+    const sc = $("#setScroll"); const top = sc ? sc.scrollTop : 0;
+    app.innerHTML = `<div class="screen"><div class="scroll" id="setScroll"><div style="padding:env(safe-area-inset-top) 16px 24px">
+      <div class="headlineMedium ink" style="padding:20px 0 0 4px">Settings</div>
+      ${S.profile.name ? `<div class="bodyMedium pencil" style="padding:0 0 8px 4px">Signed in as ${esc(S.profile.name)}</div>` : ""}
+      ${card("Appearance", `<div class="bodyMedium ink" style="padding-bottom:8px">Theme</div><div class="seg-theme">${[["system", "System"], ["light", "Light"], ["dark", "Dark"]].map(([m, l]) =>
+        `<button class="labelLarge ${S.theme === m ? "on" : ""}" data-mode="${m}">${l}</button>`).join("")}</div>`)}
+      ${card("AI assistant · Groq", `<div class="bodySmall pencil">${ai.serverHasKey ? "✅ Built-in Groq key included. Leave the field blank to use it, or paste your own to override."
+          : "No built-in Groq key — get one free at console.groq.com/keys (starts with gsk_)."}</div>
+        <div class="bodySmall pencil" style="padding-top:4px">If Groq is unreachable the app still saves your words offline, so nothing is lost.</div>
+        <div class="otf" style="margin:6px 0;--otf-r:14px;--otf-bg:var(--card)"><input id="key" type="${st.showKey ? "text" : "password"}" placeholder=" " autocomplete="off" spellcheck="false" value="${esc(st.key)}" style="padding-right:52px">
+          <label for="key">${ai.serverHasKey ? "Groq key override (optional)" : "Groq API key"}</label><button class="icon-btn trail" id="eye" aria-label="Show key">${ms(st.showKey ? "visibility_off" : "visibility")}</button></div>
+        <div class="row" style="gap:8px;padding:4px 0"><button class="btn btn-filled" id="saveKey" style="border-radius:14px">Save</button>
+          <button class="btn btn-outlined" id="test" style="border-radius:14px" ${st.testing ? "disabled" : ""}>${st.testing ? "Testing…" : "Test Groq"}</button></div>
+        ${st.test ? `<div class="bodyMedium ink" style="padding-top:6px">${esc(st.test)}</div>` : ""}`)}
+      ${card("Model", serverModels.map(([id, label]) => `<div class="row" data-model="${id}" style="padding:2px 0;cursor:pointer"><span class="radio ${st.model === id ? "on" : ""}"><i></i></span>
+          <div><div class="bodyLarge ink">${esc(label)}</div><div class="labelSmall ink">${esc(id)}</div></div></div>`).join("")
+        + `<div class="otf" style="--otf-r:14px;--otf-bg:var(--card)"><input id="custom" type="text" placeholder=" " value="${esc(st.model)}" spellcheck="false"><label for="custom">Custom Groq model id</label></div>
+        <a class="btn btn-outlined" href="https://console.groq.com/keys" target="_blank" rel="noopener" style="margin-top:8px;border-radius:14px;text-decoration:none">Get Groq key</a>`)}
+      ${card("Voice", `<div class="row" style="padding:4px 0"><div class="grow bodyLarge ink">Default speech language</div>${langToggle()}</div>
+        <div class="row"><div class="grow bodyLarge ink">Speak assistant replies aloud</div><button class="switch ${S.speakReplies ? "on" : ""}" id="spk" role="switch" aria-checked="${S.speakReplies}" aria-label="Speak assistant replies aloud"></button></div>
+        <button class="btn btn-outlined" id="ttsBtn" style="margin-top:8px;border-radius:14px">Text-to-speech settings</button>
+        <div class="bodySmall pencil" style="padding-top:8px">Tamil speech: open Google app › Settings › Voice › Languages and add தமிழ் (India). For offline use, download Tamil under 'Offline speech recognition'.</div>`)}
+      ${card("Security", `<div class="row" style="padding:4px 0"><div class="grow"><div class="bodyLarge ink">Fingerprint unlock</div><div class="bodySmall pencil">${bio ? "Use this device's fingerprint or face to unlock" : "Not available in this browser"}</div></div>
+          <button class="switch ${S.profile.credId ? "on" : ""}" id="bio" role="switch" aria-label="Fingerprint unlock" ${bio ? "" : "disabled"}></button></div>
+        <button class="btn btn-outlined" id="lockBtn" style="margin-top:8px;border-radius:14px">Lock now</button>`)}
+      <div class="bodySmall pencil" style="padding:8px 0 0 4px">Voice Diary 1.3 · all entries, photos and files are stored only in this browser on this device.</div>
+    </div></div>${bottomBar("settings")}</div>`;
+    mountLang(app); $("#setScroll").scrollTop = top;
+    $$("[data-mode]").forEach((b) => b.onclick = () => { changeTheme(b.dataset.mode); draw(); });
+    const key = $("#key"); key.oninput = () => { st.key = key.value.trim(); };
+    $("#eye").onclick = () => { st.showKey = !st.showKey; draw(); };
+    $("#saveKey").onclick = () => { persist(); toast("Saved"); };
+    $("#test").onclick = async () => { persist(); st.testing = true; draw(); st.test = await testGroq(); st.testing = false; draw(); };
+    $$("[data-model]").forEach((r) => r.onclick = () => { st.model = r.dataset.model; persist(); draw(); });
+    const custom = $("#custom"); custom.oninput = () => { st.model = custom.value; }; custom.onchange = persist;
+    $("#spk").onclick = () => { S.speakReplies = !S.speakReplies; LS.setItem("vd-speak", S.speakReplies ? "1" : "0"); draw(); };
+    $("#ttsBtn").onclick = () => toast("Browsers speak with the voices installed on your phone: add a Tamil voice in your phone's Settings › Text-to-speech.");
+    $("#bio").onclick = async () => {
+      if (S.profile.credId) { delete S.profile.credId; await db.kv.set("profile", S.profile); return draw(); }
+      try { await bioRegister(); toast("Fingerprint unlock on"); } catch (e) { toast(`Fingerprint setup failed: ${e.message || e.name}`); }
+      draw();
+    };
+    $("#lockBtn").onclick = lockNow;
   };
-  $("#lockBtn").onclick = lockNow;
-  $("#install") && ($("#install").onclick = async () => { S.installPrompt.prompt(); await S.installPrompt.userChoice; S.installPrompt = null; renderSettings(); });
-  $("#wipe").onclick = async () => {
-    if (!confirm("Erase ALL entries, photos, recordings, files and your PIN from this device? This cannot be undone.")) return;
-    if (prompt('Type "ERASE" to confirm') !== "ERASE") return;
-    await db.clearAll(); sessionStorage.clear(); location.hash = ""; location.reload();
-  };
+  cleanupFns.push(persist); // DisposableEffect { onDispose { persist() } }
+  onChanged = null;
+  draw();
 }
 
-// ---------- render ----------
+// ---------- root ----------
+let cleanupFns = [];
 async function render() {
-  cleanups.forEach((f) => { try { f(); } catch {} }); cleanups = [];
-  $$(".overlay").forEach((o) => o.remove());
+  cleanupFns.forEach((f) => { try { f(); } catch {} }); cleanupFns = [];
+  closeAllLayers(); stopPlayers(); clearUrls();
+  if (activeDictation?.active) activeDictation.stop();
   if (!S.profile || !S.unlocked) return renderLock();
-  const { name, arg } = route();
-  if (name !== "day") { urls.forEach(URL.revokeObjectURL); urls = []; }
-  window.scrollTo(0, 0);
+  const { name, arg, q } = route();
   switch (name) {
-    case "day": return renderDay(arg);
-    case "camera": return renderCamera();
-    case "voice": return renderVoice();
+    case "day": return renderDay(arg, q.get("action"));
+    case "camera": return renderCamera(arg || null, q.get("caption"));
+    case "voice": return renderVoice(arg);
     case "search": return renderSearch();
     case "settings": return renderSettings();
     default: return renderHome();
   }
 }
-
-window.addEventListener("beforeinstallprompt", (e) => { e.preventDefault(); S.installPrompt = e; });
 matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", applyTheme);
-if ("serviceWorker" in navigator) window.addEventListener("load", () => navigator.serviceWorker.register("/sw.js").catch(() => {}));
-
+if ("serviceWorker" in navigator) addEventListener("load", () => navigator.serviceWorker.register("/sw.js").catch(() => {}));
 (async () => {
   applyTheme();
   S.profile = (await db.kv.get("profile")) || null;
   if (!S.profile) S.unlocked = false;
+  try { const st = await (await fetch("/api/status")).json(); ai.serverHasKey = !!st.ai; if (st.models?.length) serverModels = st.models; } catch {}
   render();
 })();

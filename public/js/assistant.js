@@ -29,14 +29,14 @@ Rules:
 
 const entryJson = (e) => {
   const o = { id: e.id, date: e.date, type: e.type, text: e.content || "" };
-  if (e.type === "location") Object.assign(o, { address: e.address || "", lat: e.lat, lng: e.lng, map: mapsUrl(e) });
-  if (e.type === "photo") o.photo = true;
+  if (e.type === "LOCATION") Object.assign(o, { address: e.address || "", lat: e.lat, lng: e.lng, map: mapsUrl(e) });
+  if (e.type === "PHOTO") o.photo = true;
   if (e.fileName) o.file_name = e.fileName;
   if (e.transcript) o.transcript = e.transcript;
   if (e.durationMs) o.duration_s = Math.round(e.durationMs / 1000);
   return o;
 };
-export const mapsUrl = (e) => `https://www.google.com/maps/search/?api=1&query=${e.lat},${e.lng}`;
+export const mapsUrl = (e) => (e.lat != null && e.lng != null ? `https://maps.google.com/?q=${e.lat},${e.lng}` : null);
 
 const toolDate = (a) => (a.date && /^\d{4}-\d{2}-\d{2}$/.test(a.date) ? a.date : resolveIsoOrToday(a.date));
 
@@ -51,7 +51,7 @@ export async function dispatch(name, rawArgs, ctx) {
         const text = String(a.text || "").trim();
         if (!text) return { result: { ok: false, error: "text is empty" } };
         const d = toolDate(a);
-        const id = await db.addEntry({ date: d, type: "text", content: text, via: "assistant" });
+        const id = await db.addEntry({ date: d, type: "VOICE", content: text });
         return { result: { ok: true, id, date: d, saved: text }, action: { type: "open", date: d } };
       }
       case "get_notes": {
@@ -116,36 +116,49 @@ function parseInline(content) {
 }
 const clean = (s) => (s || "").replace(/<think>[\s\S]*?<\/think>/g, "").trim();
 
+/** Settings shared with the UI: model + optional own key (sent as a header, never stored server-side). */
+export const ai = { model: "openai/gpt-oss-120b", ownKey: "", serverHasKey: false, get hasKey() { return this.serverHasKey || !!this.ownKey; } };
+export async function groqChat(messages, { purpose } = {}) {
+  let r;
+  try {
+    r = await fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json", ...(ai.ownKey ? { "X-Groq-Key": ai.ownKey } : {}) },
+      body: JSON.stringify({ messages, model: ai.model, purpose }) });
+  } catch { const e = new Error("No network — handled offline."); e.network = true; throw e; }
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || `Groq: error ${r.status}.`);
+  return j.message;
+}
+
 export class Assistant {
   constructor(ctx) { this.ctx = ctx; this.history = []; }
   reset() { this.history = []; }
-  async ask(userText, viewingDate, model) {
-    try { return await this.#online(userText, viewingDate, model); }
-    catch (e) { return this.#offline(userText, e.message || "AI unavailable"); }
+  async ask(userText, viewingDate) {
+    if (!ai.hasKey) return this.#offline(userText, "No AI key set — handled offline.");
+    try { return await this.#online(userText, viewingDate); }
+    catch (e) { return this.#offline(userText, e.message || "AI error"); }
   }
-  async #chat(messages, model) {
-    const r = await fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ messages, model }) });
-    const j = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(j.error || `AI error ${r.status}`);
-    return j.message;
-  }
-  async #online(userText, viewingDate, model) {
+  async #online(userText, viewingDate) {
     const messages = [{ role: "system", content: systemPrompt(viewingDate) }, ...this.history.slice(-12)];
     const userMsg = { role: "user", content: userText };
     messages.push(userMsg);
     const actions = [], log = [];
     let finalText = "";
+    const run = async (name, args) => {
+      const out = await dispatch(name, args, this.ctx);
+      const json = JSON.stringify(out.result);
+      log.push(`${name}(${typeof args === "string" ? args : JSON.stringify(args)}) → ${json.slice(0, 160)}`);
+      if (out.action) actions.push(out.action);
+      return json;
+    };
     for (let round = 0; round < 6; round++) {
-      const msg = await this.#chat(messages, model);
+      const msg = await groqChat(messages);
       const content = clean(msg.content);
       const calls = msg.tool_calls || [];
       if (calls.length) {
         messages.push({ role: "assistant", content, tool_calls: calls });
         for (const [i, c] of calls.entries()) {
-          const out = await dispatch(c.function.name, c.function.arguments, this.ctx);
-          log.push({ name: c.function.name, args: c.function.arguments, result: out.result });
-          if (out.action) actions.push(out.action);
-          messages.push({ role: "tool", tool_call_id: c.id || `call_${i}`, name: c.function.name, content: JSON.stringify(out.result) });
+          const json = await run(c.function.name, c.function.arguments);
+          messages.push({ role: "tool", tool_call_id: c.id || `call_${i}`, name: c.function.name, content: json });
         }
         continue;
       }
@@ -153,12 +166,7 @@ export class Assistant {
       if (inline.length) {
         messages.push({ role: "assistant", content });
         let results = "Tool results:\n";
-        for (const [name, args] of inline) {
-          const out = await dispatch(name, args, this.ctx);
-          log.push({ name, args, result: out.result });
-          if (out.action) actions.push(out.action);
-          results += `${name}: ${JSON.stringify(out.result)}\n`;
-        }
+        for (const [name, args] of inline) results += `${name}: ${await run(name, args)}\n`;
         messages.push({ role: "user", content: results + "Now reply to the user briefly in their language." });
         continue;
       }
@@ -166,7 +174,7 @@ export class Assistant {
     }
     if (!finalText) finalText = containsTamil(userText) ? "முடிந்தது." : "Done.";
     this.history.push(userMsg, { role: "assistant", content: finalText });
-    return { text: finalText, action: pickAction(actions), log };
+    return { text: finalText, actions: pickAction(actions), toolLog: log };
   }
   async #offline(text, reason) {
     const intent = classify(text);
@@ -174,8 +182,8 @@ export class Assistant {
     const r = out.result, ta = containsTamil(text);
     let reply;
     switch (intent.tool) {
-      case "add_note": reply = r.ok ? (ta ? `${r.date} பக்கத்தில் சேமித்தேன்.` : `Saved to ${r.date}.`) : `Couldn't save: ${r.error}`; break;
-      case "save_location": reply = r.ok ? (ta ? "இருப்பிடம் சேமிக்கப்பட்டது." : `Location saved: ${r.address || ""}`) : (ta ? "இருப்பிடம் கிடைக்கவில்லை." : `Couldn't get location: ${r.error}`); break;
+      case "add_note": reply = r.ok ? (ta ? `${r.date} பக்கத்தில் சேமித்தேன்.` : `Saved to ${r.date}.`) : (ta ? "சேமிக்க முடியவில்லை." : `Couldn't save: ${r.error}`); break;
+      case "save_location": reply = r.ok ? (ta ? "இருப்பிடம் சேமிக்கப்பட்டது." : `Location saved: ${r.address}`) : (ta ? "இருப்பிடம் கிடைக்கவில்லை." : `Couldn't get location: ${r.error}`); break;
       case "open_camera": reply = ta ? "கேமரா திறக்கிறது." : "Opening the camera."; break;
       case "start_voice_recording": reply = ta ? "குரல் பதிவு தொடங்குகிறது." : "Starting a voice recording."; break;
       case "record_video": reply = ta ? "வீடியோ பதிவு திறக்கிறது." : "Opening the video recorder."; break;
@@ -184,13 +192,33 @@ export class Assistant {
         : (ta ? `${r.entries.length} பதிவுகள் கிடைத்தன. ` : `Found ${r.entries.length} entries. `) + r.entries.slice(0, 3).map((o) => `${o.date}: ${o.text.slice(0, 60)}`).join("; "); break;
       default: reply = "Done.";
     }
-    return { text: `${reply} (offline mode: ${reason})`, action: out.action, log: [{ name: intent.tool, args: JSON.stringify(intent.args), result: r }], offline: true };
+    return { text: reply + (ai.hasKey ? ` (${reason})` : ""), actions: out.action ? [out.action] : [],
+      toolLog: [`${intent.tool}(${JSON.stringify(intent.args)}) → ${JSON.stringify(r).slice(0, 160)}`], offline: true };
   }
 }
 
+/** Tidy speech-to-text output with the Groq model (same prompt as the Android app). */
+export async function aiCleanup(text) {
+  const msg = await groqChat([
+    { role: "system", content: "You fix speech-to-text diary notes. Correct recognition mistakes, punctuation and spacing. Keep the same language and script (Tamil stays Tamil). Keep meaning and first person voice. Output ONLY the corrected note." },
+    { role: "user", content: text }], { purpose: "tidy" });
+  return clean(msg.content) || null;
+}
+/** Live check: a tool-calling round trip (nothing is saved). Same strings as the app. */
+export async function testGroq() {
+  if (!ai.hasKey) return "❌ No Groq key";
+  try {
+    const m = await groqChat([{ role: "system", content: `You are a diary assistant. Today is ${iso(today())}. Use tools. This is a connection test: call add_note but it will not be saved.` },
+      { role: "user", content: "Save a note for today: test entry" }]);
+    return m.tool_calls?.length ? `✅ Groq connected (${ai.model}), tool calling works` : "⚠️ Groq connected but the model made no tool call";
+  } catch (e) { return `❌ ${e.message}`; }
+}
+
+// Camera / attach flows win over plain navigation; otherwise keep the last navigation only.
 function pickAction(actions) {
   const special = [...actions].reverse().find((a) => a.type === "camera" || a.type === "page");
-  return special || actions[actions.length - 1] || null;
+  if (special) return [special];
+  return actions.length ? [actions[actions.length - 1]] : [];
 }
 
 // ---- offline rule-based parser (port of OfflineCommandParser) ----
