@@ -293,7 +293,7 @@ button { cursor: pointer; border: 0; background: none; padding: 0; }
 .ring:nth-child(2) { animation-delay: -.6s; } .ring:nth-child(3) { animation-delay: -1.2s; }
 @keyframes ring { 0% { width: 76px; height: 76px; opacity: .35; } 100% { width: 112px; height: 112px; opacity: 0; } }
 .big-mic { width: 76px; height: 76px; border-radius: 50%; background: var(--primary); color: var(--on-primary); display: flex; align-items: center; justify-content: center; position: relative;
-  box-shadow: 0 4px 10px rgba(79, 70, 229, .4), 0 2px 4px rgba(79, 70, 229, .25); }
+  box-shadow: 0 4px 10px rgba(0, 0, 0, .4); }
 .big-mic .ms { font-size: 36px; }
 .big-mic:disabled { cursor: default; }
 .dot7 { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
