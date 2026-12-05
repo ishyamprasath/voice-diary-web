@@ -1,4 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#F3DC9C"/><stop offset=".5" stop-color="#C9A24B"/><stop offset="1" stop-color="#8C6A26"/></linearGradient><radialGradient id="l" cx=".35" cy=".25" r="1"><stop offset="0" stop-color="#3A2719"/><stop offset="1" stop-color="#0E0B09"/></radialGradient></defs>
-<rect width="512" height="512" rx="112" fill="url(#l)"/><g transform="translate(256 256) scale(1) translate(-256 -256)"><rect x="34" y="34" width="444" height="444" rx="84" fill="none" stroke="url(#g)" stroke-width="6"/><rect x="52" y="52" width="408" height="408" rx="68" fill="none" stroke="#C9A24B" stroke-width="2.5" stroke-dasharray="9 8" opacity=".7"/>
-<circle cx="256" cy="256" r="150" fill="none" stroke="url(#g)" stroke-width="5"/><circle cx="256" cy="256" r="134" fill="none" stroke="#C9A24B" stroke-width="2" opacity=".8"/>
-<text x="256" y="300" text-anchor="middle" font-family="Playfair Display, Georgia, serif" font-weight="700" font-size="170" fill="url(#g)">VD</text><path d="M170 340c40 24 132 24 172 0" fill="none" stroke="url(#g)" stroke-width="7" stroke-linecap="round"/><path d="M256 96l12 18-12 18-12-18z" fill="url(#g)"/></g></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="112" fill="#2B1D14"/>
+  <rect x="28" y="28" width="456" height="456" rx="92" fill="none" stroke="#C9A24B" stroke-width="6"/>
+  <rect x="48" y="48" width="416" height="416" rx="80" fill="none" stroke="#C9A24B" stroke-width="2.5" stroke-dasharray="10 9"/>
+  <circle cx="256" cy="256" r="148" fill="none" stroke="#C9A24B" stroke-width="6"/>
+  <circle cx="256" cy="256" r="132" fill="none" stroke="#C9A24B" stroke-width="2"/>
+  <text x="256" y="292" text-anchor="middle" font-family="Playfair Display, Cormorant Garamond, Georgia, serif" font-weight="700" font-size="168" fill="#C9A24B">VD</text>
+</svg>

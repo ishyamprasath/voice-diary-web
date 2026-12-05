@@ -53,7 +53,7 @@ function setLang(l) { S.sttLang = l; LS.setItem("vd-stt", l); $$(".lang-toggle")
 function applyTheme() {
   document.documentElement.removeAttribute("data-theme");
   try { LS.removeItem("vd-theme"); } catch {}
-  $('meta[name="theme-color"]')?.setAttribute("content", "#FBF6EA");
+  $('meta[name="theme-color"]')?.setAttribute("content", "#2B1D14");
 }
 
 // ---------- location (location/LocationHelper.kt) ----------
@@ -200,14 +200,14 @@ async function bioVerify() {
 // ---- leather ornaments (SVG filigree) ----
 const ORN_SVG = `<svg viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-linecap="round" aria-hidden="true"><path d="M3 61V16C3 8.8 8.8 3 16 3h45" stroke-width="1.6"/><path d="M9 61V20c0-6 5-11 11-11h41" stroke-width=".9"/><path d="M20 20c9 0 14 6 10 12s-12 3-10-3 8-7 11-3" stroke-width="1.3"/><path d="M36 9c4 6 9 6 14 3M9 36c6 4 6 9 3 14" stroke-width="1.1"/><path d="M3 3l7 0M3 3l0 7" stroke-width="2.2"/><circle cx="55" cy="9" r="1.7" fill="currentColor" stroke="none"/><circle cx="9" cy="55" r="1.7" fill="currentColor" stroke="none"/><path d="M14 14l3.2 3.2-3.2 3.2-3.2-3.2z" fill="currentColor" stroke="none"/></svg>`;
 const ORN = ["tl", "tr", "bl", "br"].map((c) => `<span class="orn ${c}">${ORN_SVG}</span>`).join("");
-const CREST = `<svg viewBox="0 0 120 120" aria-hidden="true"><defs><linearGradient id="gg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#F3DC9C"/><stop offset=".5" stop-color="#C9A24B"/><stop offset="1" stop-color="#8C6A26"/></linearGradient>
-<radialGradient id="gd" cx=".35" cy=".28" r=".9"><stop offset="0" stop-color="#3A2719"/><stop offset="1" stop-color="#14100C"/></radialGradient>
-<filter id="emb" x="-10%" y="-10%" width="120%" height="120%"><feDropShadow dx="0" dy="1.2" stdDeviation=".6" flood-color="#000" flood-opacity=".8"/></filter></defs>
-<circle cx="60" cy="60" r="57" fill="url(#gg)"/><circle cx="60" cy="60" r="52" fill="url(#gd)" stroke="#F3DC9C" stroke-width="1"/>
-<circle cx="60" cy="60" r="46" fill="none" stroke="url(#gg)" stroke-width="1" stroke-dasharray="2.5 3.2"/>
-<g filter="url(#emb)"><text x="60" y="73" text-anchor="middle" font-family="Playfair Display, Georgia, serif" font-weight="700" font-size="42" fill="url(#gg)">VD</text></g>
-<path d="M38 82c7 5 37 5 44 0" fill="none" stroke="url(#gg)" stroke-width="1.6" stroke-linecap="round"/><path d="M51 28h18M55 24h10" stroke="url(#gg)" stroke-width="1.4" stroke-linecap="round"/><path d="M60 19l2.4 3.6L60 26l-2.4-3.4z" fill="url(#gg)"/></svg>`;
-const FLOURISH = `<svg class="lock-flourish" viewBox="0 0 150 14" fill="none" stroke="currentColor" stroke-linecap="round" aria-hidden="true"><path d="M2 7h54M94 7h54" stroke-width="1"/><path d="M60 7c4-6 8-6 15 0 7-6 11-6 15 0-4 6-8 6-15 0-7 6-11 6-15 0z" stroke-width="1.2"/><circle cx="75" cy="7" r="1.8" fill="currentColor" stroke="none"/></svg>`;
+const CREST = `<svg viewBox="0 0 120 120" aria-hidden="true">
+  <circle cx="60" cy="60" r="57" fill="#F7F1E3" stroke="#C9A24B" stroke-width="3"/>
+  <circle cx="60" cy="60" r="50.5" fill="none" stroke="#C9A24B" stroke-width="1"/>
+  <text x="61" y="76" text-anchor="middle" font-family="Playfair Display, Cormorant Garamond, Georgia, serif" font-weight="700" font-size="42" fill="#1C1410">VD</text>
+  <text x="60" y="75" text-anchor="middle" font-family="Playfair Display, Cormorant Garamond, Georgia, serif" font-weight="700" font-size="42" fill="#C9A24B">VD</text>
+</svg>`;
+const ORN_RULE = `<div class="orn-rule" aria-hidden="true"><i></i></div>`;
+const ORN_RULE_WIDE = `<div class="orn-rule wide" aria-hidden="true"><i></i></div>`;
 
 // ---------- LockScreen.kt ----------
 const pinDots = (n, err) => `<div class="pin-dots ${err ? "err" : ""}">${[0, 1, 2, 3].map((i) => `<i class="${i < n ? "on" : ""}"></i>`).join("")}</div>`;
@@ -220,7 +220,7 @@ function renderLock() {
   const st = { step: 0, name: "", pin1: "", pin2: "", pin: "", error: null, fails: 0, lockedUntil: 0 };
   const setup = !S.profile;
   const frame = (inner) => `<div class="lock"><div class="lock-inner">${ORN}<div class="lock-logo">${CREST}</div><div style="height:18px"></div>
-    <div class="headlineMedium ink lock-title">Voice Diary</div>${FLOURISH}<div class="bodyMedium pencil">Your private page, every day</div><div style="height:28px"></div>${inner}</div></div>`;
+    <div class="headlineMedium ink lock-title">Voice Diary</div>${ORN_RULE}<div class="bodyMedium pencil">Your private page, every day</div><div style="height:28px"></div>${inner}</div></div>`;
   const draw = (shake) => {
     if (setup && st.step === 0) {
       app.innerHTML = frame(`<div class="titleMedium ink">Welcome! Let's lock your diary.</div><div style="height:16px"></div>
@@ -351,6 +351,7 @@ async function renderHome() {
       <div class="home-head"><div class="grow"><div class="labelMedium pencil">${D.long(today())}</div>
         <div class="headlineMedium ink pre">${S.profile.name ? `${greeting()},\n${esc(S.profile.name)}` : "My Diary"}</div></div>
         <button class="today-pill" data-go="day/${todayIso()}">${ms("menu_book", 18)}<span class="labelLarge">Today</span></button></div>
+      ${ORN_RULE}
       <div class="soft-card cal-card"><div class="inner" id="cal"></div></div>
       <div class="titleMedium ink" style="padding:12px 20px 6px">Recent pages${sums.length ? ` · ${sums.length}` : ""}</div>
       ${sums.length ? "" : emptyHint("Your diary is empty. Tap a date, use the mic button, or take a photo to write your first page.")}
@@ -607,7 +608,8 @@ async function renderDay(startIso, initialAction) {
     const yearLen = new Date(d.getFullYear(), 1, 29).getMonth() === 1 ? 366 : 365;
     return `<div class="page-head"><span class="orn tl">${ORN_SVG}</span><span class="orn tr">${ORN_SVG}</span><div class="date-block"><b>${d.getDate()}</b><span>${MON[d.getMonth()].slice(0, 3).toUpperCase()}</span></div>
       <div><div class="titleMedium ink">${WD[d.getDay()]} · ${D.weekdayTamil(d)}</div><div class="bodyMedium pencil">${D.monthName(d)} ${d.getFullYear()}</div>
-      <div class="labelSmall pencil">Day ${doy} · ${yearLen - doy} days left${entries.length ? ` · ${entries.length} entr${entries.length === 1 ? "y" : "ies"}` : ""}</div></div></div>
+      <div class="labelSmall pencil">Day ${doy} · ${yearLen - doy} days left${entries.length ? ` · ${entries.length} entr${entries.length === 1 ? "y" : "ies"}` : ""}</div></div>
+      ${ORN_RULE_WIDE}</div>
       ${entries.length ? "" : emptyHint("A blank page. Write, speak, snap a photo, attach a file or save your location.")}
       ${entries.map(entryCard).join("")}<div style="height:24px"></div>`;
   };
@@ -752,7 +754,7 @@ function renderVoice(vDate) {
   const app = $("#app");
   const comp = composer({ id: "askComp", placeholder: "…or type a command", sendLabel: "Ask", showCleanup: false, showLang: false, autoSendVoice: true, onSend: (t) => ask(t, viewingDate) });
   app.innerHTML = `<div class="screen">
-    <div class="row" style="padding:calc(16px + env(safe-area-inset-top)) 8px 8px 20px"><div class="grow"><div class="headlineMedium ink">Assistant</div>
+    <div class="row" style="padding:calc(16px + env(safe-area-inset-top, 0px)) 8px 0 20px"><div class="grow"><div class="headlineMedium ink">Assistant</div>${ORN_RULE}
       <div class="row"><span class="dot7" style="background:${ai.hasKey ? "var(--success)" : "var(--pencil)"}"></span>
       <span class="labelSmall pencil">&nbsp;&nbsp;${ai.hasKey ? `Groq · ${esc(ai.model.split("/").pop())}` : "Offline mode · add a Groq key in Settings"}</span></div></div>
       <button class="icon-btn" id="clr" aria-label="Clear conversation" style="color:var(--pencil)">${ms("delete_sweep")}</button></div>
@@ -806,8 +808,8 @@ function renderVoice(vDate) {
 let searchQuery = "";
 function renderSearch() {
   const app = $("#app");
-  app.innerHTML = `<div class="screen"><div class="col" style="flex:1;min-height:0;padding:env(safe-area-inset-top) 16px 0">
-    <div class="headlineMedium ink" style="padding-top:20px">Search</div><div class="dbl-rule" style="margin-left:0;margin-right:0"></div>
+  app.innerHTML = `<div class="screen"><div class="col" style="flex:1;min-height:0;padding:env(safe-area-inset-top, 0px) 16px 0">
+    <div class="headlineMedium ink" style="padding-top:20px">Search</div>${ORN_RULE}
     <div class="bodySmall pencil">A word, or a date like 12/11/2026, last Monday, நேற்று</div>
     <div class="input-pill" style="margin-top:14px;min-height:52px">${ms("search", 24, 'style="color:var(--pencil)"')}
       <input id="q" type="search" placeholder="Search notes, files, dates…" style="padding:12px 10px" value="${esc(searchQuery)}" autocomplete="off" aria-label="Search">
@@ -860,8 +862,8 @@ async function renderSettings() {
   const card = (title, inner) => `<div class="soft-card" style="margin:6px 0"><div style="padding:16px"><div class="titleMedium ink" style="padding-bottom:10px">${title}</div>${inner}</div></div>`;
   const draw = () => {
     const sc = $("#setScroll"); const top = sc ? sc.scrollTop : 0;
-    app.innerHTML = `<div class="screen"><div class="scroll" id="setScroll"><div style="padding:env(safe-area-inset-top) 16px 24px">
-      <div class="headlineMedium ink" style="padding:20px 0 0 4px">Settings</div><div class="dbl-rule"></div>
+    app.innerHTML = `<div class="screen"><div class="scroll" id="setScroll"><div style="padding:env(safe-area-inset-top, 0px) 16px 24px">
+      <div class="headlineMedium ink" style="padding:20px 0 0 4px">Settings</div>${ORN_RULE}
       ${S.profile.name ? `<div class="bodyMedium pencil" style="padding:0 0 8px 4px">Signed in as ${esc(S.profile.name)}</div>` : ""}
       ${card("AI assistant · Groq", `<div class="bodySmall pencil">${ai.serverHasKey ? "✅ Built-in Groq key included. Leave the field blank to use it, or paste your own to override."
           : "No built-in Groq key — get one free at console.groq.com/keys (starts with gsk_)."}</div>
